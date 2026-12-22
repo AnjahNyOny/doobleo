@@ -37,6 +37,16 @@ export default defineNuxtConfig({
     s3PublicUrl: process.env.S3_PUBLIC_URL,
     ffmpegPath: process.env.FFMPEG_PATH ?? 'ffmpeg',
 
+    // Session (nuxt-auth-utils) — le mot de passe vient de NUXT_SESSION_PASSWORD
+    session: {
+      password: '',
+      maxAge: 60 * 60 * 24 * 7, // 7 jours
+      cookie: {
+        sameSite: 'lax',
+        secure: process.env.NODE_ENV === 'production',
+      },
+    },
+
     // Publiques (exposées au client)
     public: {
       siteUrl: process.env.NUXT_PUBLIC_SITE_URL ?? 'http://localhost:3000',
@@ -60,16 +70,5 @@ export default defineNuxtConfig({
 
   imports: {
     dirs: ['composables/**'],
-  },
-
-  // ─── Config session (nuxt-auth-utils) ─────────────────────────────────────────
-  auth: {
-    session: {
-      cookie: {
-        sameSite: 'lax',
-        secure: process.env.NODE_ENV === 'production',
-      },
-      maxAge: 60 * 60 * 24 * 7, // 7 jours
-    },
   },
 })

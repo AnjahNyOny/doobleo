@@ -23,24 +23,8 @@ export default defineNitroPlugin(() => {
     // Fetch all lines for this scene
     const sceneLines = await db.select().from(linesSchema).where(eq(linesSchema.sceneId, scene.id))
 
-    let finalUrl: string
-    try {
-      const { processMixJob } = await import('../utils/mixer')
-      finalUrl = await processMixJob(data, scene, sceneLines)
-
-      if (global.__io) {
-        global.__io.to(data.roomCode).emit('mix_ready', { url: finalUrl })
-      }
-    } catch (err: any) {
-      console.error('Mix job failed:', err)
-      if (global.__io) {
-        global.__io
-          .to(data.roomCode)
-          .emit('mix_error', { message: `Erreur lors du mixage: ${err.message || err}` })
-      }
-      throw err
-    }
-    return finalUrl
+    const { processMixJob } = await import('../utils/mixer')
+    return processMixJob(data, scene, sceneLines)
   })
 
   console.log('👷 In-Memory Workers initialized (Mixing)')

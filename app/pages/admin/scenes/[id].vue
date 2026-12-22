@@ -38,12 +38,19 @@ const infoForm = reactive({
   thumbnailUrl: scene.value?.thumbnailUrl ?? '',
 })
 const savingInfo = ref(false)
+const infoError = ref('')
 
 const saveInfo = async () => {
   savingInfo.value = true
+  infoError.value = ''
   try {
-    await $fetch(`/api/admin/scenes/${sceneId}`, { method: 'PATCH', body: infoForm })
+    await $fetch(`/api/admin/scenes/${sceneId}`, {
+      method: 'PATCH',
+      body: { ...infoForm, thumbnailUrl: infoForm.thumbnailUrl || null },
+    })
     await refresh()
+  } catch {
+    infoError.value = "Les informations n'ont pas pu être enregistrées."
   } finally {
     savingInfo.value = false
   }
@@ -136,7 +143,7 @@ const togglePublish = async () => {
 
 // ─── Personnages ──────────────────────────────────────────────────────────────
 
-const newChar = reactive({ name: '', color: 'var(--theme-accent)', description: '' })
+const newChar = reactive({ name: '', color: '#cb997e', description: '' })
 const addingChar = ref(false)
 
 const addCharacter = async () => {
@@ -758,6 +765,7 @@ const onTimeUpdate = () => {
           </div>
         </div>
 
+        <p v-if="infoError" class="form-error" role="alert">{{ infoError }}</p>
         <button class="btn-primary" :disabled="savingInfo" @click="saveInfo">
           {{ savingInfo ? 'Sauvegarde...' : 'Sauvegarder' }}
         </button>

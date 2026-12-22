@@ -7,6 +7,7 @@ import os from 'node:os'
 import ffmpeg from 'fluent-ffmpeg'
 import ffmpegPath from 'ffmpeg-static'
 import { generateDownloadPresignedUrl, generateUploadPresignedUrl } from './s3'
+import { buildMixFilter } from './mixFilter'
 import type { MixJobData } from '../services/queue'
 
 if (ffmpegPath) {
@@ -54,8 +55,6 @@ export async function processMixJob(
     const chunkFiles: { file: string; startMs: number }[] = []
     let chunkIndex = 0
 
-    const assignedCharacters = new Set(data.blobs.map((b) => b.characterId))
-
     for (const player of data.blobs) {
       for (const chunk of player.chunks) {
         const chunkUrl = await generateDownloadPresignedUrl(chunk.key)
@@ -72,62 +71,17 @@ export async function processMixJob(
     await new Promise<void>((resolve, reject) => {
       const command = ffmpeg(videoFile)
 
-      let filterComplex = ''
-      let amixInputs = ''
-      let inputIndex = 1 // video is 0
-      let totalAudioInputs: number
+      if (scene.audioMeUrl) command.input(meFile)
+      for (const chunk of chunkFiles) command.input(chunk.file)
 
-      if (scene.audioMeUrl) {
-        command.input(meFile)
-
-        // Build intervals (in seconds) for enable expressions
-        const assignedIntervals = sceneLines
-          .filter((l) => assignedCharacters.has(l.characterId))
-          .map((l) => ({ start: l.startMs / 1000, end: l.endMs / 1000 }))
-
-        const unassignedIntervals = sceneLines
-          .filter((l) => !assignedCharacters.has(l.characterId))
-          .map((l) => ({ start: l.startMs / 1000, end: l.endMs / 1000 }))
-
-        const buildEnableExpr = (intervals: { start: number; end: number }[]) => {
-          if (intervals.length === 0) return '0' // Jamais vrai
-          return intervals.map((i) => `between(t,${i.start},${i.end})`).join('+')
-        }
-
-        const assignedExpr = buildEnableExpr(assignedIntervals)
-        const unassignedExpr = buildEnableExpr(unassignedIntervals)
-
-        // [0:a] (Original) muté pendant les lignes assignées
-        filterComplex += `[0:a]volume=0:enable='${assignedExpr}'[vorig];`
-        // [1:a] (M&E) muté pendant les lignes non assignées
-        filterComplex += `[1:a]volume=0:enable='${unassignedExpr}'[me];`
-
-        amixInputs += '[vorig][me]'
-        totalAudioInputs = 2
-        inputIndex++
-      } else {
-        // Si pas de piste M&E, on garde l'original tout le long
-        amixInputs += '[0:a]'
-        totalAudioInputs = 1
-      }
-
-      for (const chunk of chunkFiles) {
-        command.input(chunk.file)
-        filterComplex += `[${inputIndex}:a]volume=1.5,adelay=${chunk.startMs}:all=1,apad[a${inputIndex}];`
-        amixInputs += `[a${inputIndex}]`
-        totalAudioInputs++
-        inputIndex++
-      }
-
-      if (totalAudioInputs > 0) {
-        // Amix avec normalize=0 pour ne pas baisser le volume en fonction du nombre d'entrées
-        filterComplex += `${amixInputs}amix=inputs=${totalAudioInputs}:duration=first:dropout_transition=2:normalize=0[aout]`
-        command.complexFilter(filterComplex, ['aout'])
-        command.outputOptions(['-map 0:v', '-c:v copy', '-c:a aac', '-b:a 192k'])
-      } else {
-        // Fallback: Just copy video audio
-        command.outputOptions(['-c copy'])
-      }
+      const filter = buildMixFilter({
+        hasMe: !!scene.audioMeUrl,
+        lines: sceneLines,
+        assignedCharacterIds: data.blobs.flatMap((b) => b.characterIds),
+        chunkStartsMs: chunkFiles.map((c) => c.startMs),
+      })
+      command.complexFilter(filter, ['aout'])
+      command.outputOptions(['-map 0:v', '-c:v copy', '-c:a aac', '-b:a 192k'])
 
       command
         .output(outputFile)

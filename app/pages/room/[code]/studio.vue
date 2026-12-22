@@ -22,11 +22,11 @@ const route = useRoute()
 const router = useRouter()
 const code = route.params.code as string
 
-const { connect, getSocket, disconnect } = useSocket()
-const socket = getSocket() || connect()
+const { joinRoom, listen, emit, disconnect } = useSocket()
 
 const { loggedIn, user } = useUserSession()
 const userId = ref('')
+const username = ref('')
 
 // ─── INITIALISATION ────────────────────────────────────────────────────────
 const { data: roomInfo } = await useFetch(`/api/rooms/${code}`)
@@ -35,10 +35,19 @@ if (!roomInfo.value) {
 }
 
 onMounted(() => {
-  if (loggedIn.value && user.value) userId.value = user.value.id
-  else userId.value = sessionStorage.getItem('guestId') || ''
+  if (loggedIn.value && user.value) {
+    userId.value = user.value.id
+    username.value = user.value.username
+  } else {
+    userId.value = sessionStorage.getItem('guestId') || ''
+    username.value = sessionStorage.getItem('guestName') || ''
+  }
 
-  if (!userId.value) router.push('/')
+  if (!userId.value) {
+    router.push('/')
+    return
+  }
+  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
 })
 
 // ─── AUDIO & VIDEO SYNC ────────────────────────────────────────────────────
@@ -97,7 +106,7 @@ watch(
 
 // Synchroniser le zoom de la Waveform sur la réplique active
 const activeLineIndex = ref(0)
-const lines = ref<Line[]>([])
+const lines = ref<Line[]>((roomInfo.value?.scene?.lines as Line[]) || [])
 const activeLine = computed<Line | undefined>(() => lines.value[activeLineIndex.value])
 
 watch(
@@ -142,8 +151,15 @@ const {
   setUnassignedIntervals,
 } = usePlaybackSync(videoRef)
 
-const { isRecording, startRecording, stopRecording, recordedBlob, requestPermission, audioLevel } =
-  useMicrophone()
+const {
+  isRecording,
+  startRecording,
+  stopRecording,
+  recordedBlob,
+  requestPermission,
+  audioLevel,
+  cleanup: releaseMicrophone,
+} = useMicrophone()
 
 const isStudioReady = ref(false)
 const showMobileSidebar = ref(false)
@@ -229,8 +245,6 @@ const initUnassignedIntervals = (roomState: any) => {
 onMounted(async () => {
   await requestPermission()
 
-  lines.value = (roomInfo.value?.scene?.lines as Line[]) || []
-
   if (roomInfo.value?.scene?.audioMeUrl) {
     await loadMeTrack(roomInfo.value.scene.audioMeUrl)
   }
@@ -239,23 +253,55 @@ onMounted(async () => {
   }
 
   isStudioReady.value = true
+})
 
-  socket.emit('join_room', { roomCode: code, userId: userId.value, isHost: false })
+// Identifie la partie en cours pour retrouver ses prises après un rechargement
+const takesSession = ref('')
 
-  socket.on('room_state_update', (roomState: any) => {
-    state.value = roomState
+const restoreTakes = async (session: string) => {
+  for (const line of myLines.value) {
+    const blob = await loadTake(session, line.id)
+    if (blob && !recordedTakes.value[line.id]) recordedTakes.value[line.id] = blob
+  }
+  const nextTodo = lines.value.findIndex(
+    (l) => myCharIds.value.includes(l.characterId) && !recordedTakes.value[l.id]
+  )
+  if (nextTodo !== -1 && !isRecording.value && !pendingBlob.value) {
+    activeLineIndex.value = nextTodo
+  }
+}
 
-    // Mettre à jour les intervalles non assignés pour garder le son original
-    initUnassignedIntervals(roomState)
+const saveCurrentTake = (lineId: string, blob: Blob) => {
+  recordedTakes.value[lineId] = blob
+  if (takesSession.value) saveTake(takesSession.value, lineId, blob)
+}
 
-    const me = roomState.players.find((p: any) => p.userId === userId.value)
-    if (me?.characterIds && me.characterIds.length > 0) {
-      myCharIds.value = me.characterIds
-      // Pointer vers la première réplique de l'un de ces personnages
-      const firstMine = lines.value.findIndex((l) => myCharIds.value.includes(l.characterId))
-      if (firstMine !== -1) activeLineIndex.value = firstMine
-    }
-  })
+listen('room_state_update', (roomState: any) => {
+  if (roomState.status === 'waiting') {
+    router.push(`/room/${code}`)
+    return
+  }
+  if (roomState.status === 'mixing' || roomState.status === 'finished') {
+    router.push(`/room/${code}/playback`)
+    return
+  }
+
+  state.value = roomState
+
+  // Mettre à jour les intervalles non assignés pour garder le son original
+  initUnassignedIntervals(roomState)
+
+  const me = roomState.players.find((p: any) => p.userId === userId.value)
+  myCharIds.value = me?.characterIds ?? []
+
+  // Se placer sur sa première réplique une seule fois : les mises à jour suivantes
+  // (arrivée ou départ d'un joueur) ne doivent pas déplacer la réplique en cours.
+  if (!takesSession.value && myCharIds.value.length > 0) {
+    const firstMine = lines.value.findIndex((l) => myCharIds.value.includes(l.characterId))
+    if (firstMine !== -1) activeLineIndex.value = firstMine
+    takesSession.value = `${code}-${roomState.round}`
+    restoreTakes(takesSession.value)
+  }
 })
 
 // Détecte quand un nouvel enregistrement micro est disponible
@@ -286,6 +332,7 @@ const recordTake = async () => {
   pendingBlob.value = null
   // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
   delete recordedTakes.value[activeLine.value.id]
+  if (takesSession.value) deleteTake(takesSession.value, activeLine.value.id)
 
   await requestPermission()
 
@@ -378,7 +425,7 @@ const validateTake = () => {
   if (!activeLine.value || !currentLineTake.value) return
   stopPreview()
 
-  recordedTakes.value[activeLine.value.id] = currentLineTake.value
+  saveCurrentTake(activeLine.value.id, currentLineTake.value)
   pendingBlob.value = null
 
   // Passer à la prochaine ligne de l'un de mes personnages
@@ -397,13 +444,13 @@ const validateTake = () => {
 }
 
 const selectLine = (index: number) => {
-  if (isRecording.value) return
+  if (isRecording.value || countdown.value !== null) return
   stopPreview()
   pause()
 
   // Sauvegarde automatique de la prise non validée si on change de ligne
   if (pendingBlob.value && activeLine.value) {
-    recordedTakes.value[activeLine.value.id] = pendingBlob.value
+    saveCurrentTake(activeLine.value.id, pendingBlob.value)
   }
 
   activeLineIndex.value = index
@@ -430,7 +477,7 @@ const handleEnd = async () => {
 
   // Sauvegarde automatique de la dernière prise
   if (pendingBlob.value && activeLine.value) {
-    recordedTakes.value[activeLine.value.id] = pendingBlob.value
+    saveCurrentTake(activeLine.value.id, pendingBlob.value)
     pendingBlob.value = null
   }
 
@@ -470,12 +517,8 @@ const handleEnd = async () => {
     }
 
     // Notifier le salon avec tous les chunks
-    socket.emit('audio_uploaded_chunks', {
-      roomCode: code,
-      userId: userId.value,
-      characterId: myCharIds.value[0] || '', // Pour retrocompatibilité
-      chunks,
-    })
+    emit('audio_uploaded_chunks', { roomCode: code, userId: userId.value, chunks })
+    clearTakes()
 
     router.push(`/room/${code}/playback`)
   } catch (e) {
@@ -492,14 +535,14 @@ const getChar = (charId: string): Character | undefined => {
 
 onUnmounted(() => {
   stopPreview()
+  stopTake()
   stop()
-  stopRecording()
+  releaseMicrophone()
 })
 
 const leaveStudio = () => {
   stopPreview()
-  stop()
-  stopRecording()
+  stopTake()
   disconnect()
   router.push('/')
 }
