@@ -123,7 +123,7 @@ Lancez la base de données et Redis via Docker, puis appliquez le schéma Drizzl
 docker compose up -d
 
 # Pousser le schéma dans la base de données
-npm run db:migrate
+npm run db:push
 ```
 
 ### 4. Lancer l'application

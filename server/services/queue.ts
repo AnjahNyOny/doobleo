@@ -13,7 +13,7 @@ export class InMemoryQueue<T> {
     this.processNext()
   }
 
-  async add(name: string, data: T) {
+  async add(name: string, data: T): Promise<any> {
     return new Promise((resolve, reject) => {
       this.queue.push({ id: Math.random().toString(36).substring(7), data, resolve, reject })
       this.processNext()
@@ -44,11 +44,14 @@ export class InMemoryQueue<T> {
 export interface MixJobData {
   roomCode: string
   sceneId: string
-  blobs: { userId: string; characterId: string; chunks: { key: string; startMs: number }[] }[]
+  blobs: { userId: string; characterIds: string[]; chunks: { key: string; startMs: number }[] }[]
 }
 
 export const mixingQueue = new InMemoryQueue<MixJobData>('mixing')
 
-export const addMixJob = async (roomCode: string, sceneId: string, blobs: MixJobData['blobs']) => {
-  await mixingQueue.add('mix_scene', { roomCode, sceneId, blobs })
-}
+/** Ajoute un mixage à la file et renvoie l'URL de la vidéo finale. */
+export const addMixJob = (
+  roomCode: string,
+  sceneId: string,
+  blobs: MixJobData['blobs']
+): Promise<string> => mixingQueue.add('mix_scene', { roomCode, sceneId, blobs })

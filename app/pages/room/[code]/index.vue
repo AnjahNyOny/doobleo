@@ -9,7 +9,7 @@ const router = useRouter()
 const code = route.params.code as string
 
 const { loggedIn, user } = useUserSession()
-const { connect, disconnect } = useSocket()
+const { joinRoom, listen, emit, disconnect } = useSocket()
 
 // ─── ETAT DU JOUEUR ────────────────────────────────────────────────────────
 const userId = ref('')
@@ -35,8 +35,11 @@ onMounted(() => {
 // ─── ETAT DU SALON ─────────────────────────────────────────────────────────
 const { data: roomInfo, error, refresh } = await useFetch(`/api/rooms/${code}`)
 if (error.value) {
-  alert(error.value.data?.message || 'Erreur lors du chargement du salon.')
-  router.push('/')
+  throw createError({
+    statusCode: error.value.statusCode ?? 500,
+    message: error.value.data?.message || 'Erreur lors du chargement du salon.',
+    fatal: true,
+  })
 }
 
 const socketState = ref<any>(null)
@@ -68,7 +71,7 @@ const selectScene = async (sceneId: string) => {
 }
 
 const voteForScene = (sceneId: string) => {
-  socket.emit('player_vote_scene', { roomCode: code, userId: userId.value, sceneId })
+  emit('player_vote_scene', { roomCode: code, userId: userId.value, sceneId })
 }
 
 const getVotersForScene = (sceneId: string) => {
@@ -80,66 +83,64 @@ const getVotersForScene = (sceneId: string) => {
 }
 
 // ─── SOCKET ────────────────────────────────────────────────────────────────
-let socket: any
-
 onMounted(() => {
   if (!userId.value) return // Wait for init
+  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
+})
 
-  socket = connect()
+listen('room_state_update', async (state: any) => {
+  // La partie est lancée ou déjà terminée : on suit le groupe
+  if (state.status === 'playing') {
+    router.push(`/room/${code}/studio`)
+    return
+  }
+  if (state.status === 'mixing' || state.status === 'finished') {
+    router.push(`/room/${code}/playback`)
+    return
+  }
 
-  socket.emit('join_room', { roomCode: code, userId: userId.value, isHost: isHost.value })
+  socketState.value = state
 
-  socket.on('room_state_update', async (state: any) => {
-    // Si la scène a été modifiée ou annulée (retour au lobby), on rafraîchit les infos de la room
-    if (roomInfo.value && state.sceneId !== (roomInfo.value.sceneId || '')) {
-      await refresh()
-    }
+  // Si la scène a été modifiée ou annulée (retour au lobby), on rafraîchit les infos de la room
+  if (roomInfo.value && state.sceneId !== (roomInfo.value.sceneId || '')) {
+    await refresh()
+  }
+})
 
-    socketState.value = state
+let errorTimer: ReturnType<typeof setTimeout> | null = null
+listen('room_error', (data: { message: string }) => {
+  socketError.value = data.message
+  if (errorTimer) clearTimeout(errorTimer)
+  errorTimer = setTimeout(() => (socketError.value = ''), 4000)
+})
 
-    // Si la partie a commencé, on redirige vers le studio
-    if (state.status === 'playing') {
-      router.push(`/room/${code}/studio`)
-    }
-  })
-
-  socket.on('character_locked_error', (data: any) => {
-    socketError.value = data.message
-    setTimeout(() => (socketError.value = ''), 3000)
-  })
-
-  socket.on('start_countdown', ({ duration }: { duration: number }) => {
-    countdown.value = duration
-    // Clear any existing interval
-    if ((window as any).__countdownInterval) {
-      clearInterval((window as any).__countdownInterval)
-    }
-    const interval = setInterval(() => {
-      countdown.value! -= 1
-      if (countdown.value! <= 0) {
-        clearInterval(interval)
-        countdown.value = null
-      }
-    }, 1000)
-    ;(window as any).__countdownInterval = interval
-  })
+let countdownInterval: ReturnType<typeof setInterval> | null = null
+listen('start_countdown', ({ duration }: { duration: number }) => {
+  if (countdownInterval) clearInterval(countdownInterval)
+  countdown.value = duration
+  countdownInterval = setInterval(() => {
+    countdown.value = countdown.value && countdown.value > 1 ? countdown.value - 1 : null
+    if (countdown.value === null && countdownInterval) clearInterval(countdownInterval)
+  }, 1000)
 })
 
 onUnmounted(() => {
   // Ne pas déconnecter ici, on navigue vers studio.vue
+  if (countdownInterval) clearInterval(countdownInterval)
+  if (errorTimer) clearTimeout(errorTimer)
 })
 
 // ─── ACTIONS ───────────────────────────────────────────────────────────────
 
 const selectCharacter = (charId: string) => {
   if (countdown.value !== null) return // Bloqué pendant le compte à rebours
-  socket.emit('select_character', { roomCode: code, userId: userId.value, characterId: charId })
+  emit('select_character', { roomCode: code, userId: userId.value, characterId: charId })
 }
 
 const startGame = () => {
   if (!isHost.value) return
   // Optionnel: On peut avertir si des persos sont vides, mais on laisse l'hôte décider.
-  socket.emit('host_start_game', { roomCode: code })
+  emit('host_start_game', { roomCode: code })
 }
 
 const leaveRoom = () => {
@@ -204,15 +205,16 @@ const copyCode = () => {
         <div class="players-list">
           <div v-for="player in players" :key="player.userId" class="player-card">
             <div class="player-avatar">
-              {{ player.userId === userId.value ? username.charAt(0).toUpperCase() : '?' }}
+              {{ player.username.charAt(0).toUpperCase() }}
             </div>
             <div class="player-info">
               <span class="player-name">
-                {{ player.userId === userId.value ? username : 'Joueur connecté' }}
+                {{ player.username }}{{ player.userId === userId ? ' (vous)' : '' }}
                 <span v-if="player.userId === roomInfo?.hostUserId" class="host-badge">Hôte</span>
               </span>
+              <span v-if="!player.isConnected" class="status-choosing">Reconnexion...</span>
               <span
-                v-if="player.characterIds && player.characterIds.length > 0"
+                v-else-if="player.characterIds && player.characterIds.length > 0"
                 class="status-ready"
                 >Prêt</span
               >
@@ -223,9 +225,9 @@ const copyCode = () => {
 
         <div v-if="isHost" class="host-controls">
           <button class="btn-primary w-full" @click="startGame">Lancer la partie</button>
-          <p v-if="socketError" class="error-msg">{{ socketError }}</p>
         </div>
         <div v-else class="guest-msg">En attente du lancement par l'hôte...</div>
+        <p v-if="socketError" class="error-msg" role="alert">{{ socketError }}</p>
       </div>
 
       <!-- PANEL DROITE : Choix Scène OU Personnages -->
@@ -255,7 +257,7 @@ const copyCode = () => {
                     :key="voter.userId"
                     class="voter-dot"
                   >
-                    {{ voter.userId === userId ? username.charAt(0).toUpperCase() : '?' }}
+                    {{ voter.username.charAt(0).toUpperCase() }}
                   </span>
                 </div>
               </button>
@@ -320,6 +322,7 @@ const copyCode = () => {
   .header {
     flex-direction: row;
     justify-content: space-between;
+    padding-right: 4rem; /* place du bouton de thème, fixé en haut à droite */
   }
 }
 

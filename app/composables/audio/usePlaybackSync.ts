@@ -20,12 +20,19 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
   let meSource: AudioBufferSourceNode | null = null
   let meGainNode: GainNode | null = null
 
+  // Vrai pendant play() : la scène complète alterne entre voix originales et M&E.
+  // Pendant playSegment(), c'est le segment qui décide du son de la vidéo.
+  let isFullPlayback = false
+  let frameId: number | null = null
+
   const loopTimeUpdate = () => {
+    if (frameId !== null) cancelAnimationFrame(frameId)
+    frameId = null
     if (videoElement.value) {
       currentTimeMs.value = Math.round(videoElement.value.currentTime * 1000)
 
       // Dynamic Mute/Unmute for unassigned intervals during full playback
-      if (!isRecordingMode.value) {
+      if (isFullPlayback && !isRecordingMode.value) {
         const ct = videoElement.value.currentTime
         const isUnassigned = unassignedIntervals.value.some((i) => ct >= i.start && ct <= i.end)
 
@@ -41,7 +48,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
       }
     }
     if (videoElement.value && !videoElement.value.paused) {
-      requestAnimationFrame(loopTimeUpdate)
+      frameId = requestAnimationFrame(loopTimeUpdate)
     }
   }
 
@@ -140,6 +147,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
       segmentEndTimer = null
     }
 
+    isFullPlayback = false
     isRecordingMode.value = recording
     const startTimeSec = Math.max(0, startMs / 1000)
     const durationSec = Math.max(0.3, (endMs - startMs) / 1000)
@@ -154,8 +162,8 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
       videoElement.value.muted = recording || !!hasFullSeparation
 
       if (audioContext.value) {
-        // M&E track (joue toujours si dispo)
-        if (meBuffer) {
+        // M&E : inutile si la vidéo joue déjà sa bande originale complète
+        if (meBuffer && videoElement.value.muted) {
           meSource = audioContext.value.createBufferSource()
           meSource.buffer = meBuffer
 
@@ -212,6 +220,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
     initContext()
     if (!videoElement.value) return
     stopAudioSources()
+    isFullPlayback = true
 
     const startTimeSec = videoElement.value.currentTime
 

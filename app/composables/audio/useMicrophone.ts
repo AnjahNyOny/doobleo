@@ -23,6 +23,9 @@ export const useMicrophone = () => {
   // ─── INIT ──────────────────────────────────────────────────────────────────
 
   const requestPermission = async () => {
+    // Micro déjà ouvert : on le réutilise au lieu d'en ouvrir un nouveau à chaque prise
+    if (stream.value?.active) return
+    cleanup()
     try {
       stream.value = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
       hasPermission.value = true
@@ -123,12 +126,16 @@ export const useMicrophone = () => {
   const cleanup = () => {
     stopRecording()
     if (animationFrameId) cancelAnimationFrame(animationFrameId)
+    animationFrameId = null
+    analyser = null
     if (audioContext && audioContext.state !== 'closed') {
       audioContext.close()
     }
+    audioContext = null
     if (stream.value) {
       stream.value.getTracks().forEach((track) => track.stop())
     }
+    stream.value = null
   }
 
   return {

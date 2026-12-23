@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { Download, AlertTriangle, Clapperboard } from 'lucide-vue-next'
 
 definePageMeta({ title: 'Résultat — Doobleo' })
@@ -7,62 +7,66 @@ definePageMeta({ title: 'Résultat — Doobleo' })
 const route = useRoute()
 const code = route.params.code as string
 
-const { getSocket, disconnect } = useSocket()
-const socket = getSocket()
+const { joinRoom, listen, emit, disconnect } = useSocket()
 const router = useRouter()
 
 const isMixing = ref(true)
 const finalVideoUrl = ref<string | null>(null)
 const errorMsg = ref('')
+const pendingPlayers = ref<string[]>([])
 
 const { data: roomInfo } = await useFetch(`/api/rooms/${code}`)
 const { loggedIn, user } = useUserSession()
 const userId = ref('')
+const username = ref('')
 
 const isHost = computed(() => roomInfo.value?.hostUserId === userId.value)
 
 const returnToLobby = () => {
-  if (socket && isHost.value) {
-    socket.emit('host_return_lobby', { roomCode: code, userId: userId.value })
+  if (isHost.value) {
+    emit('host_return_lobby', { roomCode: code, userId: userId.value })
   }
 }
 
-onMounted(() => {
-  if (!socket) {
-    // Si on arrive ici sans socket (refresh manuel), on pourrait le recréer
-    // Mais pour le PoC on va juste dire qu'il y a une erreur
-    errorMsg.value = 'Connexion au salon perdue.'
-    isMixing.value = false
+// L'état du salon contient le résultat : on le retrouve même après un rechargement
+listen('room_state_update', (state: any) => {
+  if (state.status === 'waiting') {
+    router.push(`/room/${code}`)
+    return
+  }
+  const me = state.players.find((p: any) => p.userId === userId.value)
+  if (state.status === 'playing' && me?.characterIds.length > 0 && !me.hasUploaded) {
+    router.push(`/room/${code}/studio`)
     return
   }
 
-  socket.on('mix_ready', ({ url }: { url: string }) => {
-    finalVideoUrl.value = url
-    isMixing.value = false
-  })
+  pendingPlayers.value = state.players
+    .filter((p: any) => p.characterIds.length > 0 && !p.hasUploaded)
+    .map((p: any) => p.username)
+  finalVideoUrl.value = state.mixUrl
+  errorMsg.value = state.mixError || ''
+  isMixing.value = state.status !== 'finished'
+})
 
-  socket.on('mix_error', ({ message }: { message: string }) => {
-    errorMsg.value = message
-    isMixing.value = false
-  })
-
-  socket.on('room_state_update', (state: any) => {
-    if (state.status === 'waiting') {
-      router.push(`/room/${code}`)
-    }
-  })
+listen('room_error', ({ message }: { message: string }) => {
+  errorMsg.value = message
+  isMixing.value = false
 })
 
 onMounted(() => {
   if (loggedIn.value && user.value) {
     userId.value = user.value.id
+    username.value = user.value.username
   } else {
     userId.value = sessionStorage.getItem('guestId') || ''
+    username.value = sessionStorage.getItem('guestName') || ''
   }
-})
 
-onUnmounted(() => {
-  disconnect()
+  if (!userId.value) {
+    router.push('/')
+    return
+  }
+  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
 })
 
 const downloadVideo = () => {
@@ -82,13 +86,20 @@ const downloadVideo = () => {
     <div v-if="errorMsg" class="error-container glass-card">
       <h2>Oops!</h2>
       <p>{{ errorMsg }}</p>
-      <NuxtLink to="/" class="btn-primary mt-4">Retour à l'accueil</NuxtLink>
+      <button v-if="isHost" class="btn-primary mt-4" @click="returnToLobby">Retour au salon</button>
+      <NuxtLink to="/" class="btn-secondary mt-4">Retour à l'accueil</NuxtLink>
     </div>
 
     <div v-else-if="isMixing" class="mixing-container">
       <div class="loader-ring" />
-      <h2 class="text-gradient">Mixage en cours...</h2>
-      <p class="subtitle">Nos serveurs assemblent vos voix avec la vidéo originale.</p>
+      <template v-if="pendingPlayers.length > 0">
+        <h2 class="text-gradient">On attend les autres voix...</h2>
+        <p class="subtitle">Encore en studio : {{ pendingPlayers.join(', ') }}</p>
+      </template>
+      <template v-else>
+        <h2 class="text-gradient">Mixage en cours...</h2>
+        <p class="subtitle">Nos serveurs assemblent vos voix avec la vidéo originale.</p>
+      </template>
     </div>
 
     <div v-else-if="finalVideoUrl" class="result-container">
