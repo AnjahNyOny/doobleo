@@ -16,15 +16,14 @@ const errorMsg = ref('')
 const pendingPlayers = ref<string[]>([])
 
 const { data: roomInfo } = await useFetch(`/api/rooms/${code}`)
-const { loggedIn, user } = useUserSession()
-const userId = ref('')
-const username = ref('')
+const { player } = usePlayer()
+const userId = computed(() => player.value?.id ?? '')
 
 const isHost = computed(() => roomInfo.value?.hostUserId === userId.value)
 
 const returnToLobby = () => {
   if (isHost.value) {
-    emit('host_return_lobby', { roomCode: code, userId: userId.value })
+    emit('host_return_lobby', { roomCode: code })
   }
 }
 
@@ -54,26 +53,19 @@ listen('room_error', ({ message }: { message: string }) => {
 })
 
 onMounted(() => {
-  if (loggedIn.value && user.value) {
-    userId.value = user.value.id
-    username.value = user.value.username
-  } else {
-    userId.value = sessionStorage.getItem('guestId') || ''
-    username.value = sessionStorage.getItem('guestName') || ''
-  }
-
-  if (!userId.value) {
-    router.push('/')
+  if (!player.value) {
+    // Arrivé par un lien : on choisit d'abord un pseudo, le code est gardé
+    router.push({ path: '/', query: { salon: code } })
     return
   }
-  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
+  joinRoom({ roomCode: code })
 })
 
 const downloadVideo = () => {
   if (!finalVideoUrl.value) return
   const a = document.createElement('a')
-  // On utilise notre proxy pour forcer le téléchargement et éviter l'ouverture dans un nouvel onglet
-  a.href = `/api/download?url=${encodeURIComponent(finalVideoUrl.value)}`
+  // Redirige vers le stockage avec un en-tête qui force le téléchargement
+  a.href = `/api/rooms/${code}/download`
   a.download = `Doobleo_${code}.mp4`
   document.body.appendChild(a)
   a.click()

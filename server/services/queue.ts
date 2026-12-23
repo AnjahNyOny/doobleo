@@ -49,7 +49,7 @@ export interface MixJobData {
 
 export const mixingQueue = new InMemoryQueue<MixJobData>('mixing')
 
-/** Ajoute un mixage à la file et renvoie l'URL de la vidéo finale. */
+/** Ajoute un mixage à la file et renvoie la clé de stockage de la vidéo finale. */
 export const addMixJob = (
   roomCode: string,
   sceneId: string,

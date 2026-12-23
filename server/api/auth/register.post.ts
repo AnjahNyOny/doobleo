@@ -2,11 +2,16 @@ import { hash } from 'bcryptjs'
 import { eq } from 'drizzle-orm'
 import { users } from '../../db/schema/index'
 import { useDb } from '../../utils/db'
+import { RateLimiter, clientIp, enforceRateLimit } from '../../utils/rateLimit'
 import { registerSchema } from '../../utils/validation'
+
+const limiter = new RateLimiter(10, 60 * 60_000)
 
 export default defineEventHandler(async (event) => {
   // 1. Valider le body
   const body = await readValidatedBody(event, registerSchema.parse)
+
+  enforceRateLimit(limiter, clientIp(event))
 
   const db = useDb()
 

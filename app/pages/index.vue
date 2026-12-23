@@ -9,85 +9,43 @@ const { loggedIn, user } = useUserSession()
 const { logout } = useAuth()
 
 // ─── ETAT INVITE ─────────────────────────────────────────────────────────────
-const guestName = ref('')
-const guestId = ref('')
+const { player, setGuestName } = usePlayer()
+const guestName = ref(player.value?.username ?? '')
 
 const { disconnect } = useSocket()
-const availableScenes = ref<{ id: string; title: string }[]>([])
-const selectedSceneId = ref('')
-
-onMounted(async () => {
+onMounted(() => {
   disconnect() // S'assurer de nettoyer la socket en revenant à l'accueil
-  if (!loggedIn.value) {
-    const savedName = sessionStorage.getItem('guestName')
-    const savedId = sessionStorage.getItem('guestId')
-
-    if (savedName) guestName.value = savedName
-
-    if (savedId) {
-      guestId.value = savedId
-    } else {
-      // Générer un ID unique temporaire pour l'invité
-      const newId = 'guest-' + Math.random().toString(36).substring(2, 9)
-      sessionStorage.setItem('guestId', newId)
-      guestId.value = newId
-    }
-  }
-
-  // Charger les scènes disponibles
-  try {
-    const scenes = await $fetch('/api/scenes')
-    if (scenes && scenes.length > 0) {
-      availableScenes.value = scenes
-      selectedSceneId.value = scenes[0].id
-    }
-  } catch (e) {
-    console.error('Erreur chargement des scènes', e)
-  }
 })
 
-const updateGuest = () => {
-  if (guestName.value.trim()) {
-    sessionStorage.setItem('guestName', guestName.value.trim())
-  }
-}
-
 // ─── ACTIONS ─────────────────────────────────────────────────────────────────
-const roomCodeInput = ref('')
+// Pré-rempli quand on arrive d'un lien de salon sans avoir encore de pseudo
+const roomCodeInput = ref(String(useRoute().query.salon ?? '').slice(0, 6))
 const loadingCreate = ref(false)
 const errorMsg = ref('')
 
-// Récupérer le user ou l'invité
-const getCurrentUser = () => {
-  if (loggedIn.value && user.value) {
-    return { id: user.value.id, username: user.value.username, avatarUrl: user.value.avatarUrl }
-  }
-
-  if (!guestName.value.trim()) {
+// Vérifie que le joueur a une identité avant d'entrer dans un salon
+const ensurePlayer = async () => {
+  if (loggedIn.value) return true
+  const name = guestName.value.trim()
+  if (!name) {
     errorMsg.value = 'Veuillez entrer un pseudo.'
-    return null
+    return false
   }
-  updateGuest()
-  return { id: guestId.value, username: guestName.value.trim(), avatarUrl: null }
+  try {
+    await setGuestName(name)
+    return true
+  } catch (e: any) {
+    errorMsg.value = e.data?.message || "Impossible d'enregistrer ce pseudo."
+    return false
+  }
 }
 
 const createRoom = async () => {
   errorMsg.value = ''
-  const currentUser = getCurrentUser()
-  if (!currentUser) return
-
   loadingCreate.value = true
   try {
-    const res = await $fetch('/api/rooms', {
-      method: 'POST',
-      body: {
-        hostUserId: currentUser.id,
-        hostUsername: currentUser.username,
-        hostAvatarUrl: currentUser.avatarUrl,
-      },
-    })
-
-    // Redirection
+    if (!(await ensurePlayer())) return
+    const res = await $fetch('/api/rooms', { method: 'POST', body: {} })
     router.push(`/room/${res.room.code}`)
   } catch (e: any) {
     errorMsg.value = e.data?.message || 'Erreur lors de la création.'
@@ -96,18 +54,14 @@ const createRoom = async () => {
   }
 }
 
-const joinRoom = () => {
+const joinRoom = async () => {
   errorMsg.value = ''
   const code = roomCodeInput.value.toUpperCase().trim()
   if (code.length !== 6) {
     errorMsg.value = 'Le code doit contenir 6 caractères.'
     return
   }
-
-  const currentUser = getCurrentUser()
-  if (!currentUser) return
-
-  router.push(`/room/${code}`)
+  if (await ensurePlayer()) router.push(`/room/${code}`)
 }
 </script>
 
@@ -185,7 +139,6 @@ const joinRoom = () => {
                 class="input-field"
                 placeholder="Ex: John Doe"
                 maxlength="20"
-                @blur="updateGuest"
               />
               <p class="auth-hint">
                 Ou <NuxtLink to="/login" class="link">connectez-vous</NuxtLink> pour garder votre

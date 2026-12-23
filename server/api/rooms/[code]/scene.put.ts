@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { eq } from 'drizzle-orm'
 import { useDb } from '../../../utils/db'
 import { rooms, scenes } from '../../../db/schema/index'
+import { requirePlayer } from '../../../utils/player'
 import { updateRoomScene } from '../../../services/socketManager'
 
 const putSceneSchema = z.object({
@@ -9,6 +10,7 @@ const putSceneSchema = z.object({
 })
 
 export default defineEventHandler(async (event) => {
+  const player = await requirePlayer(event)
   const code = getRouterParam(event, 'code')
   if (!code) {
     throw createError({ statusCode: 400, message: 'Code du salon manquant.' })
@@ -21,6 +23,9 @@ export default defineEventHandler(async (event) => {
   const [room] = await db.select().from(rooms).where(eq(rooms.code, code)).limit(1)
   if (!room) {
     throw createError({ statusCode: 404, message: 'Salon introuvable.' })
+  }
+  if (room.hostUserId !== player.id) {
+    throw createError({ statusCode: 403, message: "Seul l'hôte peut choisir la scène." })
   }
 
   // 2. Vérifier si la scène existe et est publiée

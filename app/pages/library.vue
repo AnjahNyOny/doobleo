@@ -7,28 +7,12 @@ definePageMeta({ title: 'Bibliothèque — Doobleo' })
 
 const router = useRouter()
 const { data: scenes, pending, error } = useFetch('/api/scenes')
-const { loggedIn, user } = useUserSession()
+const { player } = usePlayer()
 
 const loadingSceneId = ref<string | null>(null)
 
-const getCurrentUser = () => {
-  if (loggedIn.value && user.value) return user.value
-
-  const guestName = sessionStorage.getItem('guestName')
-  if (guestName) {
-    let guestId = sessionStorage.getItem('guestId')
-    if (!guestId) {
-      guestId = 'guest_' + Math.random().toString(36).substring(2, 9)
-      sessionStorage.setItem('guestId', guestId)
-    }
-    return { id: guestId, username: guestName, avatarUrl: null }
-  }
-  return null
-}
-
 const hostRoomWithScene = async (sceneId: string) => {
-  const currentUser = getCurrentUser()
-  if (!currentUser) {
+  if (!player.value) {
     alert("Veuillez d'abord entrer un pseudo ou vous connecter depuis l'accueil.")
     router.push('/')
     return
@@ -38,12 +22,7 @@ const hostRoomWithScene = async (sceneId: string) => {
   try {
     const res = await $fetch('/api/rooms', {
       method: 'POST',
-      body: {
-        sceneId,
-        hostUserId: currentUser.id,
-        hostUsername: currentUser.username,
-        hostAvatarUrl: currentUser.avatarUrl,
-      },
+      body: { sceneId },
     })
     router.push(`/room/${res.room?.code || res.code}`)
   } catch (err: any) {

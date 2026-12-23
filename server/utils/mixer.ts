@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import { createWriteStream, createReadStream } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
@@ -6,7 +7,7 @@ import path from 'node:path'
 import os from 'node:os'
 import ffmpeg from 'fluent-ffmpeg'
 import ffmpegPath from 'ffmpeg-static'
-import { generateDownloadPresignedUrl, generateUploadPresignedUrl } from './s3'
+import { MIX_PREFIX, generateDownloadPresignedUrl, generateUploadPresignedUrl } from './s3'
 import { buildMixFilter } from './mixFilter'
 import type { MixJobData } from '../services/queue'
 
@@ -95,7 +96,7 @@ export async function processMixJob(
     })
 
     // 4. Upload to S3 (Streaming to avoid RAM OOM)
-    const outputKey = `mixes/${data.roomCode}-${Date.now()}.mp4`
+    const outputKey = `${MIX_PREFIX}${data.roomCode}-${randomUUID()}.mp4`
     const uploadUrl = await generateUploadPresignedUrl(outputKey, 'video/mp4')
 
     const fileStream = createReadStream(outputFile)
@@ -114,7 +115,7 @@ export async function processMixJob(
       throw new Error(`Upload failed: ${uploadRes.statusText}`)
     }
 
-    return await generateDownloadPresignedUrl(outputKey)
+    return outputKey
   } finally {
     // 5. Cleanup
     try {
