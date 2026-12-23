@@ -1,12 +1,32 @@
+<script setup lang="ts">
+const route = useRoute()
+
+useHead({
+  htmlAttrs: { lang: 'fr' },
+  title: () => (route.meta.title as string) || 'Doobleo',
+  meta: [{ name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' }],
+})
+useSeoMeta({
+  description:
+    'Redoublez vos scènes de films préférées entre amis, directement dans le navigateur, et repartez avec la vidéo.',
+  ogTitle: () => (route.meta.title as string) || 'Doobleo',
+  ogDescription: 'Prêtez votre voix : doublez une scène de film entre amis.',
+  ogType: 'website',
+  ogLocale: 'fr_FR',
+})
+</script>
+
 <template>
   <div>
     <NuxtRouteAnnouncer />
     <NuxtLayout>
       <NuxtPage />
     </NuxtLayout>
-    <div class="global-theme-toggle">
+    <!-- Les pages qui ont leur propre en-tête y placent le bouton elles-mêmes -->
+    <div v-if="!route.meta.hasThemeToggle" class="global-theme-toggle">
       <ColorModeToggle />
     </div>
+    <AppToasts />
   </div>
 </template>
 

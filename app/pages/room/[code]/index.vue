@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue'
-import { Copy, Check } from 'lucide-vue-next'
+import { Check, Clapperboard, Clock, Link, RefreshCw } from 'lucide-vue-next'
 
-definePageMeta({ title: "Salle d'attente — Doobleo" })
+definePageMeta({ title: "Salle d'attente — Doobleo", hasThemeToggle: true })
 
 const route = useRoute()
 const router = useRouter()
@@ -148,144 +148,245 @@ const isMyChar = (charId: string) => {
   return p && p.userId === userId.value
 }
 
+// ─── INVITATION ────────────────────────────────────────────────────────────
+const { show } = useToast()
 const copied = ref(false)
-const copyCode = () => {
-  navigator.clipboard.writeText(code).then(() => {
+
+const invite = async () => {
+  const url = `${window.location.origin}/room/${code}`
+  // Sur mobile, on ouvre le menu de partage du téléphone
+  if (navigator.share && window.matchMedia('(pointer: coarse)').matches) {
+    try {
+      await navigator.share({ title: 'Doobleo', text: 'Viens doubler une scène avec moi !', url })
+    } catch {
+      /* partage annulé */
+    }
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(url)
     copied.value = true
-    setTimeout(() => {
-      copied.value = false
-    }, 2000)
-  })
+    setTimeout(() => (copied.value = false), 2000)
+  } catch {
+    show(`Donnez ce code à vos amis : ${code}`)
+  }
+}
+
+// ─── AFFICHAGE ─────────────────────────────────────────────────────────────
+const MAX_PLAYERS = 6
+const freeSlots = computed(() =>
+  socketState.value
+    ? Math.max(0, (socketState.value.maxPlayers ?? MAX_PLAYERS) - players.value.length)
+    : 0
+)
+
+const lineCount = (charId: string) =>
+  (roomInfo.value?.scene?.lines ?? []).filter((l) => l.characterId === charId).length
+
+const charactersOf = (p: any) => characters.value.filter((c) => p.characterIds?.includes(c.id))
+
+const freeCharacters = computed(() => characters.value.filter((c) => !getPlayerByChar(c.id)))
+
+// Ce qui empêche encore de lancer la partie, ou null si tout est prêt
+const startBlocker = computed(() => {
+  if (!roomInfo.value?.sceneId) return 'Choisissez une scène pour commencer.'
+  if (!players.value.some((p: any) => p.characterIds?.length > 0)) {
+    return 'Il faut au moins un personnage choisi.'
+  }
+  return null
+})
+
+const isChangingScene = ref(false)
+const changeScene = () => {
+  isChangingScene.value = true
+  emit('host_return_lobby', { roomCode: code })
+  setTimeout(() => (isChangingScene.value = false), 1000)
 }
 </script>
 
 <template>
   <div class="room-page">
-    <div class="header">
-      <div class="brand text-gradient">Doobleo</div>
+    <header class="header">
+      <NuxtLink to="/" class="brand">Doobleo</NuxtLink>
       <div class="header-actions">
-        <div
-          class="room-code"
-          title="Copier le code"
-          style="cursor: pointer; display: flex; align-items: center; gap: 0.5rem"
-          @click="copyCode"
-        >
-          Code: <strong>{{ code }}</strong>
-          <Copy v-if="!copied" :size="16" class="copy-icon" />
-          <Check v-else :size="16" style="color: var(--theme-accent)" />
-          <span v-if="copied" style="font-size: 0.75rem; color: var(--theme-accent)">Copié !</span>
-        </div>
-        <button class="btn-sm-ghost" title="Quitter la partie" @click="leaveRoom">Quitter</button>
+        <ColorModeToggle />
+        <button class="btn-sm-ghost" @click="leaveRoom">Quitter</button>
       </div>
-    </div>
+    </header>
 
-    <!-- Écran Compte à rebours superposé -->
-    <div v-if="countdown !== null" class="countdown-overlay">
+    <div v-if="countdown !== null" class="countdown-overlay" role="status">
       <h2>Préparez-vous...</h2>
-      <div class="countdown-number">{{ countdown }}</div>
+      <div :key="countdown" class="countdown-number">{{ countdown }}</div>
     </div>
 
-    <div class="layout-grid" :class="{ 'blur-bg': countdown !== null }">
-      <!-- PANEL GAUCHE : Joueurs -->
-      <div class="players-panel">
+    <div class="layout">
+      <aside class="players-panel">
+        <div class="invite">
+          <p class="invite-label">Code du salon</p>
+          <p class="room-code">{{ code }}</p>
+          <button class="btn-secondary w-full" @click="invite">
+            <Check v-if="copied" :size="16" /><Link v-else :size="16" />
+            {{ copied ? 'Lien copié' : 'Inviter des amis' }}
+          </button>
+        </div>
+
         <h2 class="panel-title">Joueurs ({{ players.length }})</h2>
-        <div class="players-list">
-          <div v-for="player in players" :key="player.userId" class="player-card">
-            <div class="player-avatar">
-              {{ player.username.charAt(0).toUpperCase() }}
-            </div>
+        <ul class="players-list">
+          <li
+            v-for="p in players"
+            :key="p.userId"
+            class="player-card"
+            :class="{ 'is-away': !p.isConnected }"
+          >
+            <span
+              class="player-avatar"
+              :style="charactersOf(p)[0] && { borderColor: charactersOf(p)[0]!.color }"
+            >
+              {{ p.username.charAt(0).toUpperCase() }}
+            </span>
             <div class="player-info">
               <span class="player-name">
-                {{ player.username }}{{ player.userId === userId ? ' (vous)' : '' }}
-                <span v-if="player.userId === roomInfo?.hostUserId" class="host-badge">Hôte</span>
+                {{ p.username }}{{ p.userId === userId ? ' (vous)' : '' }}
+                <span v-if="p.userId === roomInfo?.hostUserId" class="host-badge">Hôte</span>
               </span>
-              <span v-if="!player.isConnected" class="status-choosing">Reconnexion...</span>
-              <span
-                v-else-if="player.characterIds && player.characterIds.length > 0"
-                class="status-ready"
-                >Prêt</span
-              >
-              <span v-else class="status-choosing">Choisit...</span>
+              <span v-if="!p.isConnected" class="player-status">Reconnexion...</span>
+              <span v-else-if="charactersOf(p).length > 0" class="player-status">
+                {{
+                  charactersOf(p)
+                    .map((c) => c.name)
+                    .join(', ')
+                }}
+              </span>
+              <span v-else class="player-status">
+                {{ roomInfo?.sceneId ? 'Choisit son personnage...' : 'Dans le salon' }}
+              </span>
             </div>
-          </div>
-        </div>
+          </li>
+          <li v-if="freeSlots > 0" class="free-slots">
+            {{ freeSlots }} place{{ freeSlots > 1 ? 's' : '' }} libre{{ freeSlots > 1 ? 's' : '' }}
+          </li>
+        </ul>
 
-        <div v-if="isHost" class="host-controls">
-          <button class="btn-primary w-full" @click="startGame">Lancer la partie</button>
+        <div class="start-bar">
+          <template v-if="isHost">
+            <button class="btn-primary w-full" :disabled="!!startBlocker" @click="startGame">
+              Lancer la partie
+            </button>
+            <p v-if="startBlocker" class="start-hint">{{ startBlocker }}</p>
+            <p v-else-if="freeCharacters.length > 0" class="start-hint">
+              Voix d'origine gardée pour {{ freeCharacters.map((c) => c.name).join(', ') }}.
+            </p>
+          </template>
+          <p v-else class="start-hint">L'hôte lancera la partie quand tout le monde sera prêt.</p>
+          <p v-if="socketError" class="error-msg" role="alert">{{ socketError }}</p>
         </div>
-        <div v-else class="guest-msg">En attente du lancement par l'hôte...</div>
-        <p v-if="socketError" class="error-msg" role="alert">{{ socketError }}</p>
-      </div>
+      </aside>
 
-      <!-- PANEL DROITE : Choix Scène OU Personnages -->
-      <div class="scene-panel glass-card">
+      <main class="scene-panel">
         <!-- ETAT 1 : Pas de scène choisie -->
-        <template v-if="!roomInfo?.sceneId">
-          <div class="scene-selection">
-            <h2 class="panel-title mb-4">
-              {{ isHost ? 'Choisissez une scène à doubler' : 'Votez pour la prochaine scène' }}
-            </h2>
-            <div class="scenes-grid">
-              <button
-                v-for="scene in availableScenes"
-                :key="scene.id"
-                class="scene-card"
-                :class="{ 'has-my-vote': socketState?.votes?.[userId] === scene.id }"
-                @click="isHost ? selectScene(scene.id) : voteForScene(scene.id)"
-              >
-                <div class="scene-card-content">
-                  <h3 class="scene-card-title">{{ scene.title }}</h3>
-                  <p class="scene-card-desc">{{ scene.description }}</p>
-                </div>
-                <!-- Affichage des votes -->
-                <div v-if="getVotersForScene(scene.id).length > 0" class="votes-container">
+        <template v-if="!roomInfo?.sceneId || !roomInfo.scene">
+          <h1 class="scene-title">
+            {{ isHost ? 'Quelle scène ce soir ?' : 'Votez pour une scène' }}
+          </h1>
+          <p class="instruction">
+            {{
+              isHost
+                ? 'Choisissez celle que vous allez doubler. Les votes de vos amis apparaissent dessus.'
+                : "L'hôte voit votre vote et choisit la scène."
+            }}
+          </p>
+          <p v-if="availableScenes.length === 0" class="instruction">
+            Aucune scène n'est publiée pour le moment.
+          </p>
+          <div class="scenes-grid">
+            <button
+              v-for="scene in availableScenes"
+              :key="scene.id"
+              class="scene-card"
+              :class="{ 'has-my-vote': socketState?.votes?.[userId] === scene.id }"
+              :aria-pressed="isHost ? undefined : socketState?.votes?.[userId] === scene.id"
+              @click="isHost ? selectScene(scene.id) : voteForScene(scene.id)"
+            >
+              <span class="scene-thumb">
+                <img v-if="scene.thumbnailUrl" :src="scene.thumbnailUrl" alt="" loading="lazy" />
+                <Clapperboard v-else :size="36" />
+                <span class="duration">{{ formatDuration(scene.durationMs) }}</span>
+                <span v-if="getVotersForScene(scene.id).length > 0" class="votes">
                   <span
                     v-for="voter in getVotersForScene(scene.id)"
                     :key="voter.userId"
                     class="voter-dot"
+                    :title="voter.username"
                   >
                     {{ voter.username.charAt(0).toUpperCase() }}
                   </span>
-                </div>
-              </button>
-            </div>
+                </span>
+              </span>
+              <span class="scene-card-title">{{ scene.title }}</span>
+              <span class="scene-card-desc">{{ scene.description }}</span>
+            </button>
           </div>
         </template>
 
         <!-- ETAT 2 : Scène choisie, choix des persos -->
         <template v-else>
           <div class="scene-header">
-            <h1 class="scene-title">{{ roomInfo?.scene?.title }}</h1>
-            <span class="scene-duration">▶ 00:00</span>
+            <video
+              class="scene-preview"
+              :src="roomInfo.scene.videoUrl"
+              :poster="roomInfo.scene.thumbnailUrl ?? undefined"
+              controls
+              playsinline
+              preload="metadata"
+            />
+            <div class="scene-about">
+              <h1 class="scene-title">{{ roomInfo.scene.title }}</h1>
+              <p class="scene-meta">
+                <Clock :size="16" /> {{ formatDuration(roomInfo.scene.durationMs) }}
+              </p>
+              <p v-if="roomInfo.scene.description" class="scene-card-desc">
+                {{ roomInfo.scene.description }}
+              </p>
+              <button
+                v-if="isHost"
+                class="btn-sm-ghost change-scene"
+                :disabled="isChangingScene"
+                @click="changeScene"
+              >
+                <RefreshCw :size="16" /> Changer de scène
+              </button>
+            </div>
           </div>
 
-          <p class="instruction">Choisissez votre personnage :</p>
-
+          <h2 class="cast-title">Qui doublez-vous ?</h2>
+          <p class="instruction">Vous pouvez prendre plusieurs personnages.</p>
           <div class="characters-grid">
             <button
               v-for="char in characters"
               :key="char.id"
               class="character-card"
-              :class="{
-                'is-mine': isMyChar(char.id),
-                'is-taken': isCharTakenByOther(char.id),
-              }"
+              :class="{ 'is-mine': isMyChar(char.id), 'is-taken': isCharTakenByOther(char.id) }"
               :style="{ '--char-color': char.color }"
               :disabled="isCharTakenByOther(char.id)"
+              :aria-pressed="!!isMyChar(char.id)"
               @click="selectCharacter(char.id)"
             >
-              <div class="char-color-dot" :style="{ background: char.color }" />
-              <div class="char-content">
+              <span class="char-dot"><Check v-if="isMyChar(char.id)" :size="16" /></span>
+              <span class="char-content">
                 <span class="char-name">{{ char.name }}</span>
-                <span v-if="isMyChar(char.id)" class="char-status my-status">Mon choix</span>
-                <span v-else-if="isCharTakenByOther(char.id)" class="char-status taken-status"
-                  >Déjà pris</span
-                >
-              </div>
+                <span class="char-status">
+                  <template v-if="isCharTakenByOther(char.id)">
+                    Pris par {{ getPlayerByChar(char.id)?.username }}
+                  </template>
+                  <template v-else>
+                    {{ lineCount(char.id) }} réplique{{ lineCount(char.id) > 1 ? 's' : '' }}
+                  </template>
+                </span>
+              </span>
             </button>
           </div>
         </template>
-      </div>
+      </main>
     </div>
   </div>
 </template>
@@ -293,307 +394,293 @@ const copyCode = () => {
 <style scoped>
 .room-page {
   min-height: 100vh;
-  padding: 1.5rem;
-  display: flex;
-  flex-direction: column;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 1rem 1.5rem 2rem;
 }
-
-.header {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
-  margin-bottom: 2rem;
-}
-@media (min-width: 768px) {
-  .header {
-    flex-direction: row;
-    justify-content: space-between;
-    padding-right: 4rem; /* place du bouton de thème, fixé en haut à droite */
-  }
-}
-
+.header,
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: 0.5rem;
 }
-
+.header {
+  justify-content: space-between;
+  margin-bottom: 1.5rem;
+}
 .brand {
-  font-family: 'Outfit', sans-serif;
-  font-size: 1.5rem;
-  font-weight: 800;
-}
-
-.room-code {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  padding: 0.5rem 1rem;
-  border-radius: 4px;
-  font-family: monospace;
-  font-size: 1.1rem;
-  color: var(--text-muted);
-}
-.room-code strong {
+  font-family: 'Cinzel', serif;
+  font-size: 1.4rem;
+  font-weight: 700;
   color: var(--text-main);
-  letter-spacing: 2px;
+  text-decoration: none;
 }
-
-.layout-grid {
+.layout {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 2rem;
-  flex: 1;
-  transition: filter 0.3s;
-}
-@media (min-width: 900px) {
-  .layout-grid {
-    grid-template-columns: 320px 1fr;
-  }
-}
-.blur-bg {
-  filter: blur(8px) brightness(0.6);
-  pointer-events: none;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 2.5rem;
+  align-items: start;
 }
 
-/* ─── PLAYERS PANEL ─── */
+/* ─── JOUEURS ─── */
 .players-panel {
+  position: sticky;
+  top: 1rem;
   display: flex;
   flex-direction: column;
   gap: 1rem;
+}
+.invite {
+  padding: 1.25rem;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  text-align: center;
+}
+.invite-label {
+  font-size: 0.9rem;
+  color: var(--text-muted);
+}
+.room-code {
+  margin: 0.1rem 0 0.8rem;
+  font-size: 2rem;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+  text-indent: 0.18em;
 }
 .panel-title {
-  font-size: 1.1rem;
-  color: var(--text-muted);
+  font-family: 'Montserrat', sans-serif;
+  font-size: 1rem;
 }
 .players-list {
+  list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  flex: 1;
+  gap: 0.75rem;
 }
 .player-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
-  padding: 0.75rem;
   display: flex;
   align-items: center;
   gap: 0.75rem;
 }
+.player-card.is-away {
+  opacity: 0.55;
+}
 .player-avatar {
-  width: 36px;
-  height: 36px;
-  background: var(--primary-glow);
-  border: 1px solid var(--primary);
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
   border-radius: 50%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-weight: 600;
-  color: white;
+  border: 3px solid var(--border-color);
+  background: var(--theme-secondary);
+  font-weight: 700;
+  transition: border-color 0.2s;
 }
 .player-info {
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
 .player-name {
-  color: var(--text-main);
-  font-weight: 500;
-  font-size: 0.95rem;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+  font-weight: 600;
+}
+.player-status {
+  font-size: 0.875rem;
+  color: var(--text-muted);
 }
 .host-badge {
+  margin-left: 0.3rem;
+  padding: 1px 7px;
+  border-radius: 999px;
   background: var(--theme-accent);
-  color: #451a03;
-  font-size: 0.6rem;
+  color: var(--on-accent);
+  font-size: 0.72rem;
   font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
-  text-transform: uppercase;
 }
-.status-ready {
-  font-size: 0.8rem;
-  color: #4ade80;
-}
-.status-choosing {
-  font-size: 0.8rem;
+.free-slots {
+  font-size: 0.875rem;
   color: var(--text-muted);
+  padding-left: calc(42px + 0.75rem);
 }
-
-.host-controls {
-  background: var(--bg-card);
-  padding: 1.5rem;
-  border-radius: var(--radius);
-  border: 1px solid var(--border-color);
-}
-.guest-msg {
+.start-hint,
+.error-msg {
+  margin-top: 0.6rem;
+  font-size: 0.875rem;
   text-align: center;
   color: var(--text-muted);
-  font-size: 0.9rem;
-  padding: 1rem;
-  background: rgba(255, 255, 255, 0.03);
-  border-radius: var(--radius);
 }
 .error-msg {
-  color: #f87171;
-  font-size: 0.85rem;
-  text-align: center;
-  margin-top: 0.75rem;
+  color: var(--danger);
 }
 
-/* ─── SCENE PANEL ─── */
-.scene-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-end;
-  margin-bottom: 2rem;
-  padding-bottom: 1rem;
-  border-bottom: 1px solid var(--border-color);
-}
+/* ─── SCÈNES ─── */
 .scene-title {
-  font-size: 2rem;
-  color: var(--text-main);
-}
-.scene-duration {
-  font-family: monospace;
-  color: var(--text-muted);
+  font-size: clamp(1.6rem, 3vw, 2.2rem);
+  line-height: 1.2;
 }
 .instruction {
-  font-size: 1.1rem;
+  margin: 0.4rem 0 1.25rem;
   color: var(--text-muted);
-  margin-bottom: 1.5rem;
 }
 .scenes-grid {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 1.5rem;
 }
-@media (min-width: 600px) {
-  .scenes-grid {
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  }
-}
-
 .scene-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 6px;
-  padding: 1rem;
-  text-align: left;
-  cursor: pointer;
-  transition: all 0.2s;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-}
-.scene-card:hover {
-  border-color: var(--theme-accent);
-  transform: translateY(-2px);
-}
-.scene-card.has-my-vote {
-  border-color: var(--theme-accent);
-  background: var(--bg-hover);
-}
-.scene-card-title {
-  font-size: 1rem;
-  font-weight: 600;
+  text-align: left;
+  background: none;
+  border: none;
   color: var(--text-main);
-  margin-bottom: 0.5rem;
+  cursor: pointer;
 }
-.scene-card-desc {
-  font-size: 0.85rem;
+.scene-thumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 16 / 9;
+  margin-bottom: 0.7rem;
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--theme-secondary);
   color: var(--text-muted);
+  outline: 2px solid transparent;
+  outline-offset: 3px;
+  transition: outline-color 0.15s;
 }
-.votes-container {
+.scene-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.scene-card:hover .scene-thumb,
+.scene-card.has-my-vote .scene-thumb {
+  outline-color: var(--theme-accent);
+}
+.duration {
+  position: absolute;
+  right: 0.5rem;
+  bottom: 0.5rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.75);
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.votes {
+  position: absolute;
+  top: 0.5rem;
+  left: 0.5rem;
   display: flex;
-  gap: 0.25rem;
-  margin-top: 0.75rem;
-  flex-wrap: wrap;
 }
 .voter-dot {
-  width: 24px;
-  height: 24px;
-  background: var(--primary-glow);
-  border: 1px solid var(--primary);
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  margin-right: -6px;
   border-radius: 50%;
+  border: 2px solid var(--bg-main);
+  background: var(--theme-accent);
+  color: var(--on-accent);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.scene-card-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+.scene-card-desc {
+  font-size: 0.9rem;
+  color: var(--text-muted);
+}
+.scene-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: center;
+  margin-bottom: 2.25rem;
+}
+.scene-preview {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius);
+  background: #000;
+}
+.scene-meta {
   display: flex;
   align-items: center;
-  justify-content: center;
-  font-size: 0.7rem;
-  font-weight: bold;
-  color: white;
+  gap: 0.4rem;
+  margin: 0.4rem 0;
+  color: var(--text-muted);
+}
+.change-scene {
+  margin: 0.75rem 0 0 -0.8rem;
 }
 
+/* ─── PERSONNAGES ─── */
+.cast-title {
+  font-size: 1.35rem;
+}
 .characters-grid {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 0.75rem;
 }
-@media (min-width: 600px) {
-  .characters-grid {
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  }
-}
-
 .character-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
-  padding: 1rem;
   display: flex;
   align-items: center;
-  gap: 1rem;
-  cursor: pointer;
-  transition: all 0.2s ease;
+  gap: 0.9rem;
+  min-height: 72px;
+  padding: 0.8rem 1rem;
+  border-radius: var(--radius);
+  border: 2px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-main);
   text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s;
 }
 .character-card:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--theme-accent);
-  transform: translateY(-2px);
+  border-color: var(--char-color);
 }
 .character-card.is-mine {
   border-color: var(--char-color);
-  background: var(--bg-hover);
+  background: color-mix(in srgb, var(--char-color) 14%, var(--bg-card));
 }
 .character-card.is-taken {
-  opacity: 0.4;
+  opacity: 0.6;
   cursor: not-allowed;
-  filter: grayscale(100%);
 }
-
-.char-color-dot {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
+.char-dot {
   flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--char-color);
+  color: #111;
 }
 .char-content {
   display: flex;
   flex-direction: column;
 }
 .char-name {
-  color: var(--text-main);
-  font-weight: 600;
-  font-size: 1.1rem;
+  font-size: 1.05rem;
+  font-weight: 700;
 }
 .char-status {
-  font-size: 0.75rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  margin-top: 2px;
-}
-.my-status {
-  color: var(--char-color);
-}
-.taken-status {
-  color: #f87171;
+  font-size: 0.875rem;
+  color: var(--text-muted);
 }
 
-/* ─── COUNTDOWN ─── */
+/* ─── COMPTE À REBOURS ─── */
 .countdown-overlay {
   position: fixed;
   inset: 0;
@@ -602,52 +689,76 @@ const copyCode = () => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: var(--text-main);
+  background: color-mix(in srgb, var(--bg-main) 90%, transparent);
 }
 .countdown-overlay h2 {
-  font-size: 2rem;
-  color: var(--primary);
-  margin-bottom: 1rem;
-  animation: fadeInDown 0.5s;
+  font-size: 1.75rem;
 }
 .countdown-number {
+  font-family: 'Cinzel', serif;
   font-size: 8rem;
   font-weight: 800;
-  font-family: 'Outfit', sans-serif;
-  text-shadow: 0 0 40px var(--primary-glow);
-  animation: popIn 1s infinite;
+  line-height: 1.2;
+  color: var(--theme-accent);
+  animation: pop 1s ease-out;
+}
+@keyframes pop {
+  from {
+    transform: scale(1.3);
+    opacity: 0;
+  }
+  25% {
+    transform: none;
+    opacity: 1;
+  }
 }
 
-@keyframes popIn {
-  0% {
-    transform: scale(0.5);
-    opacity: 0;
+@media (max-width: 899px) {
+  .room-page {
+    /* place de la barre de lancement fixée en bas */
+    padding: 0.75rem 1rem 8.5rem;
   }
-  20% {
-    transform: scale(1.1);
-    opacity: 1;
+  .header {
+    margin-bottom: 0.75rem;
   }
-  50% {
-    transform: scale(1);
-    opacity: 1;
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem;
   }
-  80% {
-    transform: scale(1);
-    opacity: 1;
+  .players-panel {
+    position: static;
   }
-  100% {
-    transform: scale(1.5);
-    opacity: 0;
+  .invite {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    text-align: left;
+    padding: 0.9rem 1rem;
   }
-}
-@keyframes fadeInDown {
-  from {
-    opacity: 0;
-    transform: translateY(-20px);
+  .room-code {
+    grid-column: 1;
+    margin: 0;
+    font-size: 1.5rem;
+    text-indent: 0;
   }
-  to {
-    opacity: 1;
-    transform: translateY(0);
+  .invite button {
+    grid-area: 1 / 2 / 3 / 3;
+    width: auto;
+  }
+  .start-bar {
+    position: fixed;
+    inset: auto 0 0;
+    z-index: 20;
+    padding: 0.8rem 1rem max(0.8rem, env(safe-area-inset-bottom));
+    background: var(--bg-card);
+    border-top: 1px solid var(--border-color);
+  }
+  .start-bar .start-hint {
+    margin-top: 0.35rem;
+  }
+  .scene-header {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
   }
 }
 </style>
