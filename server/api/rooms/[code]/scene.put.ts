@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm'
 import { useDb } from '../../../utils/db'
 import { rooms, scenes } from '../../../db/schema/index'
 import { requirePlayer } from '../../../utils/player'
+import { getWaveform } from '../../../services/waveform'
 import { updateRoomScene } from '../../../services/socketManager'
 
 const putSceneSchema = z.object({
@@ -49,5 +50,8 @@ export default defineEventHandler(async (event) => {
     updateRoomScene(io, code, body.sceneId)
   }
 
-  return { success: true, room: { ...room, sceneId: body.sceneId } }
+  // 5. Préparer la forme d'onde pendant que les joueurs choisissent leurs personnages
+  getWaveform(body.sceneId).catch((err) => console.error("Forme d'onde impossible :", err))
+
+  return { success: true }
 })

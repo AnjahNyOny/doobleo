@@ -15,9 +15,9 @@ if (ffmpegPath) {
   ffmpeg.setFfmpegPath(ffmpegPath)
 }
 
-async function downloadFile(url: string, dest: string) {
+export async function downloadFile(url: string, dest: string) {
   const res = await fetch(url)
-  if (!res.ok) throw new Error(`Failed to download ${url}: ${res.statusText}`)
+  if (!res.ok) throw new Error(`Téléchargement refusé (${res.status}) : ${new URL(url).pathname}`)
   if (!res.body) throw new Error('No body to download')
 
   const fileStream = createWriteStream(dest)

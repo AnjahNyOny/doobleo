@@ -10,7 +10,9 @@ import {
   generateDownloadPresignedUrl,
 } from '../utils/s3'
 import { verifyTicket, type TicketPlayer } from '../utils/ticket'
-import { addMixJob } from './queue'
+import { addMixJob, getMixJob, wakeWorker, type MixJobData } from './queue'
+import { fromRow, type PlayerState, type RoomState } from './roomState'
+import { flushRoom, saveRoom } from './roomStore'
 
 const roomCodeSchema = z.string().length(6)
 const idSchema = z.string().uuid()
@@ -27,40 +29,17 @@ const chunksSchema = z
   )
   .max(500)
 
-interface PlayerState {
-  userId: string
-  username: string
-  socketId: string
-  isConnected: boolean
-  isReady: boolean
-  characterIds: string[]
-  chunks: { key: string; startMs: number }[]
-  hasUploaded: boolean
-}
-
-// État en mémoire pour les salons (plus rapide que la DB pour la sélection des persos en temps réel)
-interface RoomState {
-  code: string
-  hostId: string
-  sceneId: string
-  players: PlayerState[]
-  status: 'waiting' | 'countdown' | 'playing' | 'review' | 'mixing' | 'finished'
-  round: number // identifie la partie en cours, change à chaque lancement
-  maxPlayers: number
-  mixKey: string | null // clé de stockage, jamais envoyée aux clients
-  mixUrl: string | null
-  mixError: string | null
-  votes: Record<string, string> // userId -> sceneId
-}
-
 // Délai laissé à un joueur déconnecté pour revenir (rechargement, coupure réseau)
 const GRACE_LOBBY_MS = 10_000
 const GRACE_GAME_MS = 120_000
+// Après un redémarrage, tout le monde se reconnecte en même temps
+const GRACE_RESTORE_MS = 30_000
 
+// État en mémoire, plus rapide que la base. Chaque changement y est aussi enregistré.
 const activeRooms = new Map<string, RoomState>()
 
 // Ce que les clients ont le droit de voir : ni ids de socket, ni clés de stockage
-const toPublicState = ({ mixKey: _mixKey, ...state }: RoomState) => ({
+const toPublicState = ({ id: _id, mixKey: _mixKey, ...state }: RoomState) => ({
   ...state,
   players: state.players.map(
     ({ userId, username, isConnected, isReady, characterIds, hasUploaded }) => ({
@@ -76,7 +55,11 @@ const toPublicState = ({ mixKey: _mixKey, ...state }: RoomState) => ({
 
 const broadcast = (io: SocketServer, state: RoomState) => {
   io.to(state.code).emit('room_state_update', toPublicState(state))
+  if (isLive(state)) saveRoom(state)
 }
+
+// Un minuteur peut se déclencher après que le salon a été oublié, puis rechargé
+const isLive = (state: RoomState) => activeRooms.get(state.code) === state
 
 const resetPlayers = (state: RoomState) => {
   state.players.forEach((p) => {
@@ -85,13 +68,15 @@ const resetPlayers = (state: RoomState) => {
   })
   state.mixKey = null
   state.mixUrl = null
+  state.mixExpiresAt = null
   state.mixError = null
 }
 
-const getOrLoadRoom = async (roomCode: string) => {
+const getOrLoadRoom = async (io: SocketServer, roomCode: string) => {
   const existing = activeRooms.get(roomCode)
   if (existing) return existing
 
+  await flushRoom(roomCode)
   const [roomData] = await useDb().select().from(rooms).where(eq(rooms.code, roomCode)).limit(1)
   if (!roomData) return null
   if (roomData.expiresAt && roomData.expiresAt < new Date()) return null
@@ -100,25 +85,31 @@ const getOrLoadRoom = async (roomCode: string) => {
   const loadedMeanwhile = activeRooms.get(roomCode)
   if (loadedMeanwhile) return loadedMeanwhile
 
-  const state: RoomState = {
-    code: roomCode,
-    hostId: roomData.hostUserId,
-    sceneId: roomData.sceneId || '',
-    players: [],
-    status: 'waiting',
-    round: 0,
-    maxPlayers: roomData.maxPlayers,
-    mixKey: null,
-    mixUrl: null,
-    mixError: null,
-    votes: {},
-  }
+  const state = fromRow(roomData)
   activeRooms.set(roomCode, state)
+  resumeRoom(io, state)
   return state
 }
 
+// Relance ce qu'un redémarrage a interrompu dans ce salon
+const resumeRoom = (io: SocketServer, state: RoomState) => {
+  if (state.status === 'mixing') {
+    syncMix(io, state).catch((err) => console.error('Reprise du mixage impossible :', err))
+  } else if (state.status === 'finished') {
+    publishMix(io, state).catch((err) => console.error('Vidéo finale introuvable :', err))
+  }
+
+  // Les joueurs qui ne reviennent pas laissent leur place
+  setTimeout(() => {
+    if (!isLive(state)) return
+    const away = state.players.filter((p) => !p.isConnected && !p.socketId)
+    away.forEach((p) => removePlayer(io, state, p))
+    deleteRoomIfAbandoned(state)
+  }, GRACE_RESTORE_MS)
+}
+
 const deleteRoomIfAbandoned = (state: RoomState) => {
-  if (state.status !== 'mixing' && !state.players.some((p) => p.isConnected)) {
+  if (isLive(state) && state.status !== 'mixing' && !state.players.some((p) => p.isConnected)) {
     activeRooms.delete(state.code)
   }
 }
@@ -132,24 +123,49 @@ const startMixIfReady = (io: SocketServer, state: RoomState) => {
   state.status = 'mixing'
   broadcast(io, state)
 
-  const blobs = dubbers.map((p) => ({
-    userId: p.userId,
-    characterIds: p.characterIds,
-    chunks: p.chunks,
-  }))
-  const round = state.round
+  syncMix(io, state).catch((err) => {
+    console.error('Mise en file du mixage impossible :', err)
+    finishMix(io, state, { error: MIX_FAILED })
+  })
+}
 
-  addMixJob(state.code, state.sceneId, blobs)
-    .then(async (key) => {
-      const url = await generateDownloadPresignedUrl(key, MIX_TTL_MS / 1000)
-      finishMix(io, state, round, { key, url })
-    })
-    .catch((err) => {
-      console.error('Mix job failed:', err)
-      finishMix(io, state, round, { error: 'Le mixage a échoué. Relancez une partie.' })
-    })
-    // Les voix ne servent plus une fois le mix terminé, réussi ou non
-    .then(() => deleteRecordings(blobs.flatMap((b) => b.chunks.map((c) => c.key))))
+const MIX_RECHECK_MS = 10_000
+const MIX_FAILED = 'Le mixage a échoué. Relancez une partie.'
+
+// Aligne le salon sur la file de mixage : met la partie en file, attend, ou affiche le résultat.
+// Peut être rappelé sans risque, une partie n'a qu'un seul mixage.
+const syncMix = async (io: SocketServer, state: RoomState) => {
+  const { round } = state
+  const job = await getMixJob(state.id, round)
+  // L'hôte a pu revenir au salon et relancer une partie entre-temps
+  if (!isLive(state) || state.round !== round || state.status !== 'mixing') return
+
+  if (!job) {
+    const blobs = state.players
+      .filter((p) => p.characterIds.length > 0)
+      .map(({ userId, characterIds, chunks }) => ({ userId, characterIds, chunks }))
+    await addMixJob(state.id, { roomCode: state.code, sceneId: state.sceneId, round, blobs })
+  } else if (job.status === 'done' && job.outputKey) {
+    finishMix(io, state, { key: job.outputKey, expiresAt: job.updatedAt.getTime() + MIX_TTL_MS })
+  } else if (job.status === 'failed') {
+    finishMix(io, state, { error: MIX_FAILED })
+  } else {
+    wakeWorker()
+  }
+
+  // Pendant une mise en ligne, l'ancien serveur peut finir ce mixage sans pouvoir nous prévenir
+  if (state.status !== 'mixing') return
+  setTimeout(() => {
+    if (state.round === round) syncMix(io, state).catch(() => {})
+  }, MIX_RECHECK_MS)
+}
+
+/** La file a fini un mixage : prévient le salon et efface les voix, qui ne servent plus. */
+export const onMixSettled = async (io: SocketServer | undefined, data: MixJobData) => {
+  // Sans connexion ouverte, le salon lira le résultat à son prochain chargement
+  const state = activeRooms.get(data.roomCode)
+  if (io && state?.status === 'mixing') await syncMix(io, state)
+  await deleteRecordings(data.blobs.flatMap((b) => b.chunks.map((c) => c.key)))
 }
 
 const deleteRecordings = async (keys: string[]) => {
@@ -162,25 +178,44 @@ const deleteRecordings = async (keys: string[]) => {
 const finishMix = (
   io: SocketServer,
   state: RoomState,
-  round: number,
-  result: { key?: string; url?: string; error?: string }
+  result: { key: string; expiresAt: number } | { error: string }
 ) => {
-  // L'hôte a pu revenir au salon et relancer une partie entre-temps
-  if (state.round !== round || state.status !== 'mixing') return
   state.status = 'finished'
-  state.mixKey = result.key ?? null
-  state.mixUrl = result.url ?? null
-  state.mixError = result.error ?? null
+  if ('error' in result) {
+    state.mixError = result.error
+    state.mixExpiresAt = Date.now() + MIX_TTL_MS
+    broadcast(io, state)
+    deleteRoomIfAbandoned(state)
+    return
+  }
+  state.mixKey = result.key
+  state.mixExpiresAt = result.expiresAt
+  publishMix(io, state)
+    .catch((err) => {
+      console.error('Lien de la vidéo finale impossible :', err)
+      state.mixError = MIX_FAILED
+      broadcast(io, state)
+    })
+    .then(() => deleteRoomIfAbandoned(state))
+}
+
+// Donne aux joueurs un lien vers la vidéo finale, jusqu'à son expiration
+const publishMix = async (io: SocketServer, state: RoomState) => {
+  const { round, mixKey, mixExpiresAt } = state
+  if (!mixKey || !mixExpiresAt) return
+  const remainingMs = Math.max(1000, mixExpiresAt - Date.now())
+  const url = await generateDownloadPresignedUrl(mixKey, Math.ceil(remainingMs / 1000))
+  if (!isLive(state) || state.round !== round || state.status !== 'finished') return
+  state.mixUrl = url
   broadcast(io, state)
-  deleteRoomIfAbandoned(state)
 
   setTimeout(() => {
-    if (state.round !== round || state.status !== 'finished' || !state.mixKey) return
+    if (!isLive(state) || state.round !== round || state.status !== 'finished') return
     state.mixKey = null
     state.mixUrl = null
     state.mixError = 'La vidéo a expiré : elle est supprimée après 30 minutes.'
     broadcast(io, state)
-  }, MIX_TTL_MS)
+  }, remainingMs)
 }
 
 const removePlayer = (io: SocketServer, state: RoomState, player: PlayerState) => {
@@ -208,19 +243,24 @@ const leaveRooms = (io: SocketServer, socket: Socket, exceptRoom?: string) => {
 const recordingPrefix = (state: RoomState, playerId: string) =>
   `${RECORDING_PREFIX}${state.code}/${state.round}/${playerId}/`
 
-/** Dossier où ce joueur peut envoyer ses prises, ou null s'il n'a rien à enregistrer. */
-export const getRecordingPrefix = (roomCode: string, playerId: string): string | null => {
-  const state = activeRooms.get(roomCode)
+// Salon demandé par une requête HTTP, qui peut arriver avant la reconnexion du joueur
+const findRoomFor = async (roomCode: string, playerId: string) => {
+  const io = global.__io
+  const state = io ? await getOrLoadRoom(io, roomCode) : null
   const player = state?.players.find((p) => p.userId === playerId)
-  if (!state || state.status !== 'playing' || !player || player.hasUploaded) return null
-  return player.characterIds.length > 0 ? recordingPrefix(state, playerId) : null
+  return state && player ? { state, player } : null
+}
+
+/** Dossier où ce joueur peut envoyer ses prises, ou null s'il n'a rien à enregistrer. */
+export const getRecordingPrefix = async (roomCode: string, playerId: string) => {
+  const room = await findRoomFor(roomCode, playerId)
+  if (!room || room.state.status !== 'playing' || room.player.hasUploaded) return null
+  return room.player.characterIds.length > 0 ? recordingPrefix(room.state, playerId) : null
 }
 
 /** Clé de la vidéo finale, si ce joueur fait partie du salon. */
-export const getRoomMix = (roomCode: string, playerId: string): string | null => {
-  const state = activeRooms.get(roomCode)
-  return state?.players.some((p) => p.userId === playerId) ? state.mixKey : null
-}
+export const getRoomMix = async (roomCode: string, playerId: string) =>
+  (await findRoomFor(roomCode, playerId))?.state.mixKey ?? null
 
 export const initSocketManager = (io: SocketServer) => {
   // L'identité vient d'un billet signé par le serveur, jamais de ce que déclare le navigateur
@@ -248,7 +288,7 @@ export const initSocketManager = (io: SocketServer) => {
       if (!parsed.success) return
       const roomCode = parsed.data
       try {
-        const state = await getOrLoadRoom(roomCode)
+        const state = await getOrLoadRoom(io, roomCode)
         if (!state) {
           socket.emit('room_error', { message: 'Salon introuvable ou expiré.' })
           return
@@ -335,7 +375,7 @@ export const initSocketManager = (io: SocketServer) => {
       io.to(state.code).emit('start_countdown', { duration: 3 })
 
       setTimeout(() => {
-        if (state.status !== 'countdown') return
+        if (!isLive(state) || state.status !== 'countdown') return
         state.status = 'playing'
         broadcast(io, state)
       }, 3000)
@@ -377,21 +417,28 @@ export const initSocketManager = (io: SocketServer) => {
     })
 
     // ─── FIN DE L'ENREGISTREMENT ET UPLOAD ───────────────────────────────────
-    socket.on('audio_uploaded_chunks', (payload) => {
+    // Le navigateur garde ses prises tant qu'il n'a pas reçu `true`, et réessaie sinon
+    socket.on('audio_uploaded_chunks', (payload, ack) => {
+      const reply = (isSaved: boolean) => typeof ack === 'function' && ack(isSaved)
       const room = findRoom(payload?.roomCode)
       const chunks = chunksSchema.safeParse(payload?.chunks)
-      if (!room || !chunks.success) return
+      if (!room || !chunks.success) return reply(false)
       const { state, player } = room
-      if (state.status !== 'playing' || player.hasUploaded) return
+      // Déjà reçues : la première confirmation s'est perdue
+      if (player.hasUploaded) return reply(true)
+      if (state.status !== 'playing') return reply(false)
 
       // Un joueur ne peut soumettre que les fichiers de son propre dossier
       const prefix = recordingPrefix(state, userId)
-      if (!chunks.data.every((c) => c.key.startsWith(prefix) && !c.key.includes('..'))) return
+      if (!chunks.data.every((c) => c.key.startsWith(prefix) && !c.key.includes('..'))) {
+        return reply(false)
+      }
 
       player.chunks = chunks.data
       player.hasUploaded = true
       broadcast(io, state)
       startMixIfReady(io, state)
+      flushRoom(state.code).then(() => reply(true))
     })
 
     // ─── DECONNEXION ─────────────────────────────────────────────────────────
@@ -407,7 +454,8 @@ export const initSocketManager = (io: SocketServer) => {
         const grace = state.status === 'waiting' ? GRACE_LOBBY_MS : GRACE_GAME_MS
         setTimeout(() => {
           const isStillAway = !player.isConnected && player.socketId === socket.id
-          if (isStillAway && state.players.includes(player)) removePlayer(io, state, player)
+          if (isStillAway && isLive(state) && state.players.includes(player))
+            removePlayer(io, state, player)
         }, grace)
       }
     })

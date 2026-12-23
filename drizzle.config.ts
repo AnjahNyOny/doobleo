@@ -9,5 +9,7 @@ export default defineConfig({
     url: process.env.DATABASE_URL!,
   },
   verbose: true,
-  strict: true,
+  // Render n’a pas de terminal : une confirmation bloquerait le déploiement.
+  // Les changements qui perdraient des données restent refusés.
+  strict: false,
 })

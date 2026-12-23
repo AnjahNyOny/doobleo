@@ -10,6 +10,9 @@ interface JoinPayload {
 // Dernier salon rejoint, pour y revenir tout seul après une coupure réseau
 let currentRoom: JoinPayload | null = null
 
+// Un redémarrage du serveur peut prendre une bonne minute
+const CONFIRM_TIMEOUT_MS = 90_000
+
 export const useSocket = () => {
   const config = useRuntimeConfig()
 
@@ -62,6 +65,23 @@ export const useSocket = () => {
     connect().emit(event, payload)
   }
 
+  /** Envoie un message et attend que le serveur confirme. Réessaie pendant un redémarrage. */
+  const emitUntilSaved = async (event: string, payload: unknown) => {
+    const deadline = Date.now() + CONFIRM_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      const socket = connect()
+      if (socket.connected) {
+        const isSaved = await socket
+          .timeout(5000)
+          .emitWithAck(event, payload)
+          .catch(() => false)
+        if (isSaved) return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
+    throw new Error('Pas de confirmation du serveur')
+  }
+
   /** Quitte le salon et ferme la connexion. */
   const disconnect = () => {
     currentRoom = null
@@ -72,5 +92,5 @@ export const useSocket = () => {
     }
   }
 
-  return { joinRoom, listen, emit, disconnect }
+  return { joinRoom, listen, emit, emitUntilSaved, disconnect }
 }

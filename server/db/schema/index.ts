@@ -9,6 +9,8 @@ import {
   pgEnum,
   jsonb,
 } from 'drizzle-orm/pg-core'
+import type { MixJobData } from '../../services/queue'
+import type { RoomSnapshot } from '../../services/roomState'
 
 // ─── Enums ────────────────────────────────────────────────────────────────────
 
@@ -42,6 +44,18 @@ export const scenes = pgTable('scenes', {
   isPublished: boolean('is_published').notNull().default(false),
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
+})
+
+// ─── scene_waveforms ──────────────────────────────────────────────────────────
+// Forme d'onde de la voix originale, calculée une fois par le serveur
+
+export const sceneWaveforms = pgTable('scene_waveforms', {
+  sceneId: uuid('scene_id')
+    .primaryKey()
+    .references(() => scenes.id, { onDelete: 'cascade' }),
+  source: text('source').notNull(), // URL analysée : si elle change, on recalcule
+  peaks: text('peaks').notNull(), // un octet par pic, en base64
+  durationMs: integer('duration_ms').notNull(),
 })
 
 // ─── characters ───────────────────────────────────────────────────────────────
@@ -85,6 +99,9 @@ export const rooms = pgTable('rooms', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
   expiresAt: timestamp('expires_at'), // nettoyage auto des salons inactifs
+  // Partie en cours, pour la reprendre après un redémarrage. Contient des clés de stockage :
+  // ne jamais l'envoyer aux clients.
+  liveState: jsonb('live_state').$type<RoomSnapshot>(),
 })
 
 // ─── room_players ─────────────────────────────────────────────────────────────
@@ -121,7 +138,7 @@ export const recordings = pgTable('recordings', {
 })
 
 // ─── mix_jobs ─────────────────────────────────────────────────────────────────
-// Suivi des jobs FFmpeg (BullMQ)
+// File de mixage FFmpeg (voir services/queue.ts)
 
 export const mixJobs = pgTable('mix_jobs', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -133,6 +150,10 @@ export const mixJobs = pgTable('mix_jobs', {
   downloadUrl: text('download_url'), // URL signée temporaire
   expiresAt: timestamp('expires_at'), // expiration du lien de téléchargement
   errorMessage: text('error_message'),
+  data: jsonb('data').$type<MixJobData>(),
+  outputKey: text('output_key'), // clé de stockage du MP4 final
+  attempts: integer('attempts').notNull().default(0),
+  lockedUntil: timestamp('locked_until', { withTimezone: true }), // bail du serveur qui mixe
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 })

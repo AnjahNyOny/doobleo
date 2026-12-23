@@ -10,10 +10,12 @@ export default defineEventHandler(async (event) => {
 
   const db = useDb()
 
-  const [room] = await db.select().from(rooms).where(eq(rooms.code, code)).limit(1)
-  if (!room) {
+  const [row] = await db.select().from(rooms).where(eq(rooms.code, code)).limit(1)
+  if (!row) {
     throw createError({ statusCode: 404, message: 'Salon introuvable.' })
   }
+  // L'état de la partie contient des clés de stockage
+  const room = { ...row, liveState: undefined }
 
   if (room.expiresAt && room.expiresAt < new Date()) {
     throw createError({ statusCode: 410, message: 'Ce salon a expiré. Créez-en un nouveau.' })

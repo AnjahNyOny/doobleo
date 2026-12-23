@@ -1,31 +1,42 @@
-import ffmpegPath from 'ffmpeg-static'
-import ffmpeg from 'fluent-ffmpeg'
 import { eq } from 'drizzle-orm'
 import { useDb } from '../utils/db'
-import { scenes, lines as linesSchema } from '../db/schema/index'
-import { mixingQueue } from '../services/queue'
+import { scenes, lines } from '../db/schema/index'
+import { processMixJob } from '../utils/mixer'
+import {
+  closeMixWorker,
+  deleteOldMixJobs,
+  startMixWorker,
+  type MixJobData,
+} from '../services/queue'
+import { closeRoomStore, forgetExpiredRooms } from '../services/roomStore'
+import { onMixSettled } from '../services/socketManager'
 
-// Tell fluent-ffmpeg where the binary is
-if (ffmpegPath) {
-  ffmpeg.setFfmpegPath(ffmpegPath)
+const runMix = async (data: MixJobData) => {
+  const db = useDb()
+  const [scene] = await db.select().from(scenes).where(eq(scenes.id, data.sceneId)).limit(1)
+  if (!scene) throw new Error('Scene not found')
+  const sceneLines = await db.select().from(lines).where(eq(lines.sceneId, scene.id))
+  return processMixJob(data, scene, sceneLines)
 }
 
-export default defineNitroPlugin(() => {
-  // ─── 1. Worker de mixage (Existant) ────────────────────────────────────────
-  mixingQueue.process(async (job) => {
-    const data = job.data
-    // Récupérer les infos de la scène
-    const db = useDb()
-    const [scene] = await db.select().from(scenes).where(eq(scenes.id, data.sceneId)).limit(1)
+export default defineNitroPlugin((nitroApp) => {
+  // Reprend aussi les mixages interrompus par le dernier arrêt
+  startMixWorker({ run: runMix, onSettled: (data) => onMixSettled(global.__io, data) })
 
-    if (!scene) throw new Error('Scene not found')
+  Promise.all([deleteOldMixJobs(), forgetExpiredRooms()]).catch((err) =>
+    console.error('Nettoyage de la base impossible :', err)
+  )
 
-    // Fetch all lines for this scene
-    const sceneLines = await db.select().from(linesSchema).where(eq(linesSchema.sceneId, scene.id))
-
-    const { processMixJob } = await import('../utils/mixer')
-    return processMixJob(data, scene, sceneLines)
+  // Mise en ligne d'une nouvelle version : on passe la main proprement
+  let closing: Promise<unknown> | null = null
+  const shutdown = () => {
+    // Les navigateurs se reconnectent d'eux-mêmes à la nouvelle instance
+    global.__io?.engine.close()
+    closing ??= Promise.allSettled([closeMixWorker(), closeRoomStore()])
+    return closing
+  }
+  process.once('SIGTERM', shutdown)
+  nitroApp.hooks.hook('close', async () => {
+    await shutdown()
   })
-
-  console.log('👷 In-Memory Workers initialized (Mixing)')
 })

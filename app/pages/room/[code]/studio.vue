@@ -9,7 +9,7 @@ const route = useRoute()
 const router = useRouter()
 const code = route.params.code as string
 
-const { joinRoom, listen, emit, disconnect } = useSocket()
+const { joinRoom, listen, emitUntilSaved, disconnect } = useSocket()
 
 const { player } = usePlayer()
 const { showError } = useToast()
@@ -73,11 +73,15 @@ watch(
         interact: false, // Statistique
       })
 
-      const audioToLoad = roomInfo.value.scene.audioVocalsUrl || roomInfo.value.scene.videoUrl
+      const { id, audioVocalsUrl, videoUrl } = roomInfo.value.scene
       try {
-        await wavesurfer.load(audioToLoad)
+        // Calculée par le serveur : inutile de télécharger et décoder la piste une fois de plus
+        const { peaks, durationMs } = await $fetch(`/api/scenes/${id}/waveform`)
+        const values = Array.from(atob(peaks), (c) => c.charCodeAt(0) / 255)
+        await wavesurfer?.load('', [values], durationMs / 1000)
       } catch (err) {
-        console.warn('Erreur WaveSurfer', err)
+        console.warn("Forme d'onde du serveur indisponible", err)
+        await wavesurfer?.load(audioVocalsUrl || videoUrl).catch(() => {})
       }
     }
   },
@@ -511,6 +515,8 @@ const completedLinesCount = computed(() => {
 
 // ─── FIN & UPLOAD ──────────────────────────────────────────────────────────
 const isUploading = ref(false)
+let hasLeft = false
+onUnmounted(() => (hasLeft = true))
 
 const isFinishOpen = ref(false)
 const finishDialog = ref<HTMLDialogElement | null>(null)
@@ -565,6 +571,9 @@ const handleEnd = async () => {
         {
           method: 'POST',
           body: { roomCode: code, contentType: blob.type, size: blob.size },
+          // Le serveur peut être en train de redémarrer
+          retry: 5,
+          retryDelay: 2000,
         }
       )
 
@@ -581,12 +590,14 @@ const handleEnd = async () => {
     }
 
     // Notifier le salon avec tous les chunks
-    emit('audio_uploaded_chunks', { roomCode: code, chunks })
+    await emitUntilSaved('audio_uploaded_chunks', { roomCode: code, chunks })
     clearTakes()
 
     router.push(`/room/${code}/playback`)
   } catch (e) {
     console.error(e)
+    // La partie a continué sans nous (retour au salon par l'hôte)
+    if (hasLeft) return
     showError("L'envoi a échoué. Vos prises sont gardées, réessayez.")
   } finally {
     isUploading.value = false
