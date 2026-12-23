@@ -9,6 +9,8 @@ import {
   type MixJobData,
 } from '../services/queue'
 import { closeRoomStore, forgetExpiredRooms } from '../services/roomStore'
+import { getWaveform } from '../services/waveform'
+import { decodePeaks, timeLines } from '../../shared/utils/rythmo'
 import { onMixSettled } from '../services/socketManager'
 
 const runMix = async (data: MixJobData) => {
@@ -16,7 +18,16 @@ const runMix = async (data: MixJobData) => {
   const [scene] = await db.select().from(scenes).where(eq(scenes.id, data.sceneId)).limit(1)
   if (!scene) throw new Error('Scene not found')
   const sceneLines = await db.select().from(lines).where(eq(lines.sceneId, scene.id))
-  return processMixJob(data, scene, sceneLines)
+
+  // Créneaux séparés de leurs voisins : sinon la voix originale d'une réplique doublée
+  // s'entendrait dans le créneau, trop large, de la suivante
+  const waveform = await getWaveform(scene.id).catch((err) => {
+    console.warn('Mixage avec les créneaux bruts :', err)
+    return null
+  })
+  const timings = waveform && timeLines(sceneLines, decodePeaks(waveform.peaks))
+  const slots = sceneLines.map((line) => ({ ...line, ...timings?.get(line.id)?.slot }))
+  return processMixJob(data, scene, slots)
 }
 
 export default defineNitroPlugin((nitroApp) => {

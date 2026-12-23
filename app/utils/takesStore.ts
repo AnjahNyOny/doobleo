@@ -1,5 +1,11 @@
 // Sauvegarde des prises dans IndexedDB : recharger la page ne doit pas les perdre.
 
+export interface Take {
+  blob: Blob
+  /** Position du début de l'enregistrement dans la scène. */
+  startMs: number
+}
+
 const DB_NAME = 'doobleo-takes'
 const STORE = 'takes'
 
@@ -37,14 +43,14 @@ const run = async <T>(
 }
 
 // `session` identifie une partie : code du salon + numéro de manche
-export const saveTake = (session: string, lineId: string, blob: Blob) =>
-  run('readwrite', (store) => store.put(blob, `${session}/${lineId}`))
+export const saveTake = (session: string, lineId: string, take: Take) =>
+  run('readwrite', (store) => store.put(take, `${session}/${lineId}`))
 
 export const deleteTake = (session: string, lineId: string) =>
   run('readwrite', (store) => store.delete(`${session}/${lineId}`))
 
 export const loadTake = (session: string, lineId: string) =>
-  run<Blob | undefined>('readonly', (store) => store.get(`${session}/${lineId}`))
+  run<Take | undefined>('readonly', (store) => store.get(`${session}/${lineId}`))
 
 /** Efface toutes les prises de l'appareil (elles ne servent plus une fois envoyées). */
 export const clearTakes = () => run('readwrite', (store) => store.clear())

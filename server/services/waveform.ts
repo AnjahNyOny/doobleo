@@ -8,9 +8,12 @@ import { useDb } from '../utils/db'
 import { scenes, sceneWaveforms } from '../db/schema/index'
 import { extractKeyFromUrl, generateDownloadPresignedUrl } from '../utils/s3'
 import { downloadFile } from '../utils/mixer'
-import { PEAKS_PER_SECOND, PeakCollector } from '../utils/peaks'
+import { PeakCollector } from '../utils/peaks'
+import { PEAKS_PER_SECOND } from '../../shared/utils/rythmo'
 
 const SAMPLE_RATE = 8000
+// À changer si le format des pics change, pour recalculer ceux déjà en base
+const ENCODING = 'v2'
 const TIMEOUT_MS = 2 * 60_000
 
 export interface Waveform {
@@ -56,13 +59,14 @@ const loadOrCompute = async (sceneId: string): Promise<Waveform | null> => {
   const [scene] = await db.select().from(scenes).where(eq(scenes.id, sceneId)).limit(1)
   if (!scene) return null
 
-  const source = scene.audioVocalsUrl || scene.videoUrl
+  const audioUrl = scene.audioVocalsUrl || scene.videoUrl
+  const source = `${ENCODING}|${audioUrl}`
   const [saved] = await db.select().from(sceneWaveforms).where(eq(sceneWaveforms.sceneId, sceneId))
   if (saved?.source === source) return { peaks: saved.peaks, durationMs: saved.durationMs }
 
-  const url = source.includes('.r2.cloudflarestorage.com')
-    ? await generateDownloadPresignedUrl(extractKeyFromUrl(source))
-    : source
+  const url = audioUrl.includes('.r2.cloudflarestorage.com')
+    ? await generateDownloadPresignedUrl(extractKeyFromUrl(audioUrl))
+    : audioUrl
   const waveform = await downloadAndAnalyse(url)
   await db
     .insert(sceneWaveforms)
