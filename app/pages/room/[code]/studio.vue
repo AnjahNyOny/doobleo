@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
-import WaveSurfer from 'wavesurfer.js'
 import { ArrowLeft, Menu, MicOff, Rocket } from 'lucide-vue-next'
 
 definePageMeta({ title: 'Studio — Doobleo', hasThemeToggle: true })
@@ -51,84 +50,22 @@ const state = ref<any>(null)
 const myCharIds = ref<string[]>([])
 
 const videoRef = ref<HTMLVideoElement | null>(null)
-const waveformContainerRef = ref<HTMLElement | null>(null)
-let wavesurfer: WaveSurfer | null = null
-
-// Init WaveSurfer when elements are ready
-watch(
-  [videoRef, waveformContainerRef],
-  async ([videoEl, containerEl]) => {
-    if (videoEl && containerEl && roomInfo.value?.scene?.videoUrl && !wavesurfer) {
-      wavesurfer = WaveSurfer.create({
-        container: containerEl,
-        waveColor: 'rgba(203, 153, 126, 0.55)',
-        progressColor: 'rgba(203, 153, 126, 0.55)',
-        cursorColor: 'transparent', // On cache le curseur puisque c'est statique pour la durée
-        height: 48,
-        normalize: true,
-        barWidth: 2,
-        barGap: 1,
-        barRadius: 2,
-        hideScrollbar: true, // Cache la scrollbar
-        interact: false, // Statistique
-      })
-
-      const { id, audioVocalsUrl, videoUrl } = roomInfo.value.scene
-      try {
-        // Calculée par le serveur : inutile de télécharger et décoder la piste une fois de plus
-        const { peaks, durationMs } = await $fetch(`/api/scenes/${id}/waveform`)
-        const values = Array.from(atob(peaks), (c) => c.charCodeAt(0) / 255)
-        await wavesurfer?.load('', [values], durationMs / 1000)
-      } catch (err) {
-        console.warn("Forme d'onde du serveur indisponible", err)
-        await wavesurfer?.load(audioVocalsUrl || videoUrl).catch(() => {})
-      }
-    }
-  },
-  { immediate: true }
-)
-
-// Synchroniser le zoom de la Waveform sur la réplique active
 const activeLineIndex = ref(0)
 const lines = ref<Line[]>((roomInfo.value?.scene?.lines as Line[]) || [])
 const activeLine = computed<Line | undefined>(() => lines.value[activeLineIndex.value])
 
-watch(
-  [activeLine, () => wavesurfer],
-  ([line, ws]) => {
-    if (line && ws && waveformContainerRef.value) {
-      const durationSec = (line.endMs - line.startMs) / 1000
-      if (durationSec > 0) {
-        const width = waveformContainerRef.value.clientWidth || 800
-        const pxPerSec = width / durationSec
-        ws.setOptions({ minPxPerSec: pxPerSec })
-
-        // Petit délai pour laisser le zoom s'appliquer avant de scroller
-        setTimeout(() => {
-          ws.setScrollTime(line.startMs / 1000)
-        }, 50)
-      }
-    }
-  },
-  { immediate: true }
+// Voix originale : elle donne le rythme du texte et les bornes de chaque extrait
+const vocalPeaks = shallowRef<number[] | null>(null)
+const timings = computed(() => timeLines(lines.value, vocalPeaks.value))
+const activeWindow = computed(() =>
+  activeLine.value ? timings.value.get(activeLine.value.id)?.window : undefined
 )
-
-onUnmounted(() => {
-  if (wavesurfer) {
-    wavesurfer.destroy()
-    wavesurfer = null
-  }
-  if (wavesurferRecorded) {
-    wavesurferRecorded.destroy()
-    wavesurferRecorded = null
-  }
-})
 
 const {
   isPlaying,
-  currentTimeMs,
   loadMeTrack,
   loadVocalsTrack,
+  loadVoiceTrack,
   playSegment,
   pause,
   stop,
@@ -140,6 +77,7 @@ const {
   startRecording,
   stopRecording,
   recordedBlob,
+  getRecordingStart,
   requestPermission,
   audioLevel,
   hasPermission,
@@ -148,65 +86,29 @@ const {
 
 const isStudioReady = ref(false)
 const showMobileSidebar = ref(false)
-// Prises validées (lineId -> Blob)
-const recordedTakes = ref<Record<string, Blob>>({})
+// Prises validées (lineId -> prise)
+const recordedTakes = ref<Record<string, Take>>({})
 
-// Prise temporaire pour la réplique sélectionnée (Blob)
-const pendingBlob = ref<Blob | null>(null)
+// Prise temporaire pour la réplique sélectionnée
+const pendingTake = ref<Take | null>(null)
 
 // Prise actuelle pour la réplique sélectionnée (soit validée, soit tout juste enregistrée)
-const currentLineTake = computed<Blob | null>(() => {
+const currentLineTake = computed<Take | null>(() => {
   if (!activeLine.value) return null
-  return pendingBlob.value || recordedTakes.value[activeLine.value.id] || null
+  return pendingTake.value || recordedTakes.value[activeLine.value.id] || null
 })
 
-// Init WaveSurfer recorded (Vert)
-const waveformRecordedRef = ref<HTMLElement | null>(null)
-let wavesurferRecorded: WaveSurfer | null = null
+// Forme d'onde de la prise, dessinée sous la voix originale. Décodée ici, prête à réécouter.
+const takeWave = shallowRef<{ peaks: number[]; startMs: number } | null>(null)
+watch(currentLineTake, async (take) => {
+  takeWave.value = null
+  if (!take) return
+  const buffer = await loadVoiceTrack(take.blob)
+  if (buffer && currentLineTake.value === take) {
+    takeWave.value = { peaks: peaksFromBuffer(buffer), startMs: take.startMs }
+  }
+})
 
-watch(
-  [activeLine, waveformRecordedRef, currentLineTake],
-  async ([line, containerEl, takeBlob]) => {
-    if (!line || !containerEl) return
-
-    if (!wavesurferRecorded) {
-      wavesurferRecorded = WaveSurfer.create({
-        container: containerEl,
-        waveColor: 'rgba(47, 158, 100, 0.75)', // Vert translucide
-        progressColor: 'rgba(47, 158, 100, 1)',
-        cursorColor: 'transparent',
-        height: 48,
-        normalize: true,
-        barWidth: 2,
-        barGap: 1,
-        barRadius: 2,
-        hideScrollbar: true,
-        interact: false,
-      })
-    }
-
-    // Sync la largeur / échelle avec l'original
-    const durationSec = (line.endMs - line.startMs) / 1000
-    if (durationSec > 0) {
-      const width = containerEl.clientWidth || 800
-      const pxPerSec = width / durationSec
-      wavesurferRecorded.setOptions({ minPxPerSec: pxPerSec })
-    }
-
-    if (takeBlob) {
-      try {
-        await wavesurferRecorded.loadBlob(takeBlob)
-      } catch (err) {
-        console.warn('Erreur chargement prise', err)
-      }
-    } else {
-      wavesurferRecorded.empty()
-    }
-  },
-  { immediate: true }
-)
-
-// L'audio player (previewAudio) est maintenant géré par wavesurferRecorded
 const isReviewing = ref(false)
 
 const initUnassignedIntervals = (roomState: any) => {
@@ -227,16 +129,21 @@ const initUnassignedIntervals = (roomState: any) => {
   setUnassignedIntervals(unassignedIntervals)
 }
 
+const loadPeaks = async (sceneId: string) => {
+  const { peaks } = await $fetch(`/api/scenes/${sceneId}/waveform`)
+  return decodePeaks(peaks)
+}
+
 onMounted(async () => {
-  await requestPermission()
-
-  if (roomInfo.value?.scene?.audioMeUrl) {
-    await loadMeTrack(roomInfo.value.scene.audioMeUrl)
-  }
-  if (roomInfo.value?.scene?.audioVocalsUrl) {
-    await loadVocalsTrack(roomInfo.value.scene.audioVocalsUrl)
-  }
-
+  const scene = roomInfo.value?.scene
+  if (!scene) return
+  const [vocals, peaks] = await Promise.all([
+    scene.audioVocalsUrl ? loadVocalsTrack(scene.audioVocalsUrl) : null,
+    loadPeaks(scene.id).catch(() => null),
+    scene.audioMeUrl ? loadMeTrack(scene.audioMeUrl) : null,
+    requestPermission(),
+  ])
+  vocalPeaks.value = peaks ?? (vocals ? peaksFromBuffer(vocals) : null)
   isStudioReady.value = true
 })
 
@@ -245,20 +152,23 @@ const takesSession = ref('')
 
 const restoreTakes = async (session: string) => {
   for (const line of myLines.value) {
-    const blob = await loadTake(session, line.id)
-    if (blob && !recordedTakes.value[line.id]) recordedTakes.value[line.id] = blob
+    const saved: Take | Blob | undefined = await loadTake(session, line.id)
+    if (!saved || recordedTakes.value[line.id]) continue
+    // Prises d'avant la mise à jour : elles commençaient avec la réplique
+    recordedTakes.value[line.id] =
+      saved instanceof Blob ? { blob: saved, startMs: line.startMs } : saved
   }
   const nextTodo = lines.value.findIndex(
     (l) => myCharIds.value.includes(l.characterId) && !recordedTakes.value[l.id]
   )
-  if (nextTodo !== -1 && !isRecording.value && !pendingBlob.value) {
+  if (nextTodo !== -1 && !isRecording.value && !pendingTake.value) {
     activeLineIndex.value = nextTodo
   }
 }
 
-const saveCurrentTake = (lineId: string, blob: Blob) => {
-  recordedTakes.value[lineId] = blob
-  if (takesSession.value) saveTake(takesSession.value, lineId, blob)
+const saveCurrentTake = (lineId: string, take: Take) => {
+  recordedTakes.value[lineId] = take
+  if (takesSession.value) saveTake(takesSession.value, lineId, { ...take })
 }
 
 listen('room_state_update', (roomState: any) => {
@@ -295,9 +205,12 @@ const seekTo = (ms: number) => {
 }
 
 // L'image et la bande suivent la réplique choisie
-watch([activeLine, isStudioReady], ([line]) => {
-  if (line && !isPlaying.value && !isRecording.value) seekTo(line.startMs)
-})
+const rewind = () => {
+  if (activeWindow.value && !isPlaying.value && !isRecording.value) {
+    seekTo(activeWindow.value.startMs)
+  }
+}
+watch([activeLine, isStudioReady], rewind)
 
 const isMyTurn = computed(
   () => !!activeLine.value && myCharIds.value.includes(activeLine.value.characterId)
@@ -347,8 +260,9 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
 // Détecte quand un nouvel enregistrement micro est disponible
 watch(recordedBlob, (blob) => {
-  if (blob) {
-    pendingBlob.value = blob
+  // Annulé avant le départ de la vidéo : rien à garder
+  if (blob && takeStartMs.value !== null) {
+    pendingTake.value = { blob, startMs: takeStartMs.value }
   }
 })
 
@@ -358,11 +272,15 @@ watch(recordedBlob, (blob) => {
 const playReference = () => {
   if (!activeLine.value || isRecording.value) return
   stopPreview()
-  playSegment(activeLine.value.startMs, activeLine.value.endMs, false)
+  playSegment({ ...activeWindow.value!, mode: 'listen', onEnd: rewind })
 }
 
 // 2. Enregistrer
 const COUNTDOWN_SECONDS = 3
+// Le micro s'ouvre juste avant l'extrait, pour ne pas couper une attaque
+const RECORD_LEAD_MS = 300
+// Position du début de la prise dans la scène, connue une fois la vidéo partie
+const takeStartMs = ref<number | null>(null)
 const countdown = ref<number | null>(null)
 let countdownTimer: ReturnType<typeof setInterval> | null = null
 
@@ -374,7 +292,7 @@ const recordTake = async () => {
   stopPreview()
 
   // Efface l'ancienne prise (fait disparaître la courbe verte instantanément)
-  pendingBlob.value = null
+  pendingTake.value = null
   // eslint-disable-next-line @typescript-eslint/no-dynamic-delete
   delete recordedTakes.value[activeLine.value.id]
   if (takesSession.value) deleteTake(takesSession.value, activeLine.value.id)
@@ -383,28 +301,48 @@ const recordTake = async () => {
   if (!hasPermission.value) return
 
   // Se caler sur la première image, puis lancer le compte à rebours
-  const line = activeLine.value
-  seekTo(line.startMs)
-  cue.value = { startMs: line.startMs, at: performance.now() + COUNTDOWN_SECONDS * 1000 }
+  const { startMs, endMs } = activeWindow.value!
+  const leadMs = Math.min(RECORD_LEAD_MS, startMs)
+  takeStartMs.value = null
+  seekTo(startMs)
+  cue.value = { startMs, at: performance.now() + COUNTDOWN_SECONDS * 1000 }
   countdown.value = COUNTDOWN_SECONDS
   countdownTimer = setInterval(() => {
     const remaining = (cue.value?.at ?? 0) - performance.now()
+    if (remaining <= leadMs && !isRecording.value) startRecording()
     if (remaining > 0) {
       countdown.value = Math.ceil(remaining / 1000)
       return
     }
-    clearCountdown()
+    stopCountdownTimer()
 
-    // Démarrer réellement l'enregistrement (fond M&E seul ou muet), jusqu'à la fin du timecode
-    startRecording()
-    playSegment(line.startMs, line.endMs, true, stopRecording)
-  }, 30)
+    // Fond M&E seul ou muet, jusqu'à la fin de l'extrait
+    playSegment({
+      startMs,
+      endMs,
+      mode: 'record',
+      onStart: (at) => {
+        // La bande suivait le compte à rebours, elle suit maintenant la vidéo
+        cue.value = null
+        takeStartMs.value = Math.max(0, Math.round(startMs - (at - getRecordingStart())))
+      },
+      onEnd: () => {
+        cue.value = null
+        stopRecording()
+        rewind()
+      },
+    })
+  }, 15)
 }
 
-const clearCountdown = () => {
+const stopCountdownTimer = () => {
   if (countdownTimer) clearInterval(countdownTimer)
   countdownTimer = null
   countdown.value = null
+}
+
+const clearCountdown = () => {
+  stopCountdownTimer()
   cue.value = null
 }
 
@@ -413,56 +351,28 @@ const stopTake = () => {
   clearCountdown()
   stopRecording()
   pause()
+  rewind()
 }
 
 // 3. Écouter ma propre prise
-const playMyTake = () => {
-  if (!activeLine.value || !currentLineTake.value || isRecording.value) return
-  stopPreview()
-
+const playMyTake = async () => {
+  const take = currentLineTake.value
+  if (!take || !activeWindow.value || isRecording.value) return
   isReviewing.value = true
-
-  // Lancer la vidéo au bon endroit
-  if (videoRef.value) {
-    videoRef.value.currentTime = activeLine.value.startMs / 1000
-    videoRef.value.muted = true
-    videoRef.value.play().catch(() => {})
-  }
-
-  if (wavesurferRecorded) {
-    wavesurferRecorded.play()
-    wavesurferRecorded.once('finish', () => {
-      stopPreview()
-    })
-  }
+  await playSegment({
+    ...activeWindow.value,
+    mode: 'review',
+    voiceStartMs: take.startMs,
+    onEnd: stopPreview,
+  })
 }
 
 const stopPreview = () => {
-  if (wavesurferRecorded && wavesurferRecorded.isPlaying()) {
-    wavesurferRecorded.pause()
-    wavesurferRecorded.setTime(0)
-  }
-  if (isReviewing.value) {
-    pause()
-    isReviewing.value = false
-  }
+  if (!isReviewing.value) return
+  pause()
+  isReviewing.value = false
+  rewind()
 }
-
-// ─── CURSEUR DE LECTURE ────────────────────────────────────────────────────
-const playheadProgress = computed(() => {
-  if (!activeLine.value || !currentTimeMs.value) return -1
-
-  if (!isRecording.value && !isPlaying.value && !isReviewing.value) return -1
-
-  const total = activeLine.value.endMs - activeLine.value.startMs
-  if (total <= 0) return -1
-
-  const relativeTime = currentTimeMs.value - activeLine.value.startMs
-
-  if (relativeTime < 0 || relativeTime > total) return -1
-
-  return Math.min(Math.max((relativeTime / total) * 100, 0), 100)
-})
 
 // 4. Valider la prise
 const validateTake = () => {
@@ -470,7 +380,7 @@ const validateTake = () => {
   stopPreview()
 
   saveCurrentTake(activeLine.value.id, currentLineTake.value)
-  pendingBlob.value = null
+  pendingTake.value = null
 
   // Passer à la prochaine ligne de l'un de mes personnages
   const nextMine = lines.value.findIndex(
@@ -495,12 +405,12 @@ const selectLine = (index: number) => {
   pause()
 
   // Sauvegarde automatique de la prise non validée si on change de ligne
-  if (pendingBlob.value && activeLine.value) {
-    saveCurrentTake(activeLine.value.id, pendingBlob.value)
+  if (pendingTake.value && activeLine.value) {
+    saveCurrentTake(activeLine.value.id, pendingTake.value)
   }
 
   activeLineIndex.value = index
-  pendingBlob.value = null
+  pendingTake.value = null
 }
 
 // ─── MES RÉPLIQUES ─────────────────────────────────────────────────────────
@@ -533,9 +443,9 @@ const missingCount = computed(() => myLines.value.length - completedLinesCount.v
 
 const askToFinish = () => {
   // La prise en cours compte, même si elle n'a pas été validée
-  if (pendingBlob.value && activeLine.value) {
-    saveCurrentTake(activeLine.value.id, pendingBlob.value)
-    pendingBlob.value = null
+  if (pendingTake.value && activeLine.value) {
+    saveCurrentTake(activeLine.value.id, pendingTake.value)
+    pendingTake.value = null
   }
   isFinishOpen.value = true
 }
@@ -547,9 +457,9 @@ const handleEnd = async () => {
   stopRecording()
 
   // Sauvegarde automatique de la dernière prise
-  if (pendingBlob.value && activeLine.value) {
-    saveCurrentTake(activeLine.value.id, pendingBlob.value)
-    pendingBlob.value = null
+  if (pendingTake.value && activeLine.value) {
+    saveCurrentTake(activeLine.value.id, pendingTake.value)
+    pendingTake.value = null
   }
 
   if (!myCharIds.value.length) {
@@ -562,9 +472,8 @@ const handleEnd = async () => {
     const takesEntries = Object.entries(recordedTakes.value)
     const chunks: { key: string; startMs: number }[] = []
 
-    for (const [lineId, blob] of takesEntries) {
-      const line = lines.value.find((l) => l.id === lineId)
-      if (!line) continue
+    for (const [lineId, { blob, startMs }] of takesEntries) {
+      if (!lines.value.some((l) => l.id === lineId)) continue
 
       const { presignedUrl, key } = await $fetch<{ presignedUrl: string; key: string }>(
         '/api/recordings/upload',
@@ -586,7 +495,7 @@ const handleEnd = async () => {
         xhr.send(blob)
       })
 
-      chunks.push({ key, startMs: line.startMs })
+      chunks.push({ key, startMs })
     }
 
     // Notifier le salon avec tous les chunks
@@ -660,7 +569,7 @@ const leaveStudio = () => {
             isRecording ||
             isUploading ||
             countdown !== null ||
-            (!completedLinesCount && !pendingBlob)
+            (!completedLinesCount && !pendingTake)
           "
           @click="askToFinish"
         >
@@ -686,6 +595,9 @@ const leaveStudio = () => {
 
       <StudioRythmoBand
         :lines="lines"
+        :timings="timings"
+        :peaks="vocalPeaks"
+        :take="takeWave"
         :characters="roomInfo?.scene?.characters ?? []"
         :my-char-ids="myCharIds"
         :active-line-id="activeLine?.id"
@@ -703,20 +615,6 @@ const leaveStudio = () => {
             {{ getChar(activeLine.characterId)?.name || 'Personnage' }}
           </span>
           <p class="main-text">{{ activeLine.text }}</p>
-        </div>
-
-        <div class="waveforms" :class="{ 'has-take': currentLineTake }">
-          <div ref="waveformContainerRef" class="waveform" />
-          <div ref="waveformRecordedRef" class="waveform waveform-take" />
-          <div
-            v-show="playheadProgress >= 0"
-            class="playhead"
-            :style="{ left: playheadProgress + '%' }"
-          />
-          <p class="waveform-legend">
-            <span class="legend-ref">Voix originale</span>
-            <span v-if="currentLineTake" class="legend-take">Votre prise</span>
-          </p>
         </div>
 
         <div v-if="isStudioReady && isMyTurn && !hasPermission" class="mic-blocked" role="alert">
@@ -934,45 +832,6 @@ const leaveStudio = () => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-}
-.waveforms {
-  position: relative;
-  height: 48px;
-  margin-bottom: 1.2rem;
-}
-.waveform {
-  position: absolute;
-  inset: 0;
-}
-.has-take .waveform:not(.waveform-take) {
-  opacity: 0.45;
-}
-.playhead {
-  position: absolute;
-  inset-block: 0;
-  width: 2px;
-  background: var(--rec);
-}
-.waveform-legend {
-  position: absolute;
-  top: 100%;
-  left: 0;
-  display: flex;
-  gap: 1rem;
-  font-size: 0.8rem;
-  color: var(--text-muted);
-}
-.waveform-legend span::before {
-  content: '';
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  margin-right: 0.35rem;
-  border-radius: 2px;
-  background: var(--theme-accent);
-}
-.legend-take::before {
-  background: var(--success) !important;
 }
 .not-my-turn,
 .mic-blocked {

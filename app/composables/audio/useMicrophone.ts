@@ -19,6 +19,8 @@ export const useMicrophone = () => {
   let mediaRecorder: MediaRecorder | null = null
   let audioChunks: Blob[] = []
   const recordedBlob = ref<Blob | null>(null)
+  // Instant réel du début de la prise (performance.now)
+  let recordingStartedAt = 0
 
   // ─── INIT ──────────────────────────────────────────────────────────────────
 
@@ -110,6 +112,8 @@ export const useMicrophone = () => {
       recordedBlob.value = new Blob(audioChunks, { type: mimeType })
     }
 
+    // Pas l'événement `start` : il arrive bien après le premier échantillon enregistré
+    recordingStartedAt = performance.now()
     mediaRecorder.start(100) // Collect chunks every 100ms
     isRecording.value = true
   }
@@ -144,6 +148,7 @@ export const useMicrophone = () => {
     error,
     audioLevel,
     recordedBlob,
+    getRecordingStart: () => recordingStartedAt,
     requestPermission,
     startRecording,
     stopRecording,

@@ -1,6 +1,6 @@
-export const PEAKS_PER_SECOND = 100
+import { PEAKS_PER_SECOND, encodePeak } from '../../shared/utils/rythmo.ts'
 
-/** Réduit un flux PCM 16 bits mono à un octet par intervalle : l'amplitude la plus forte. */
+/** Réduit un flux PCM 16 bits mono à un octet par intervalle, d'après l'amplitude la plus forte. */
 export class PeakCollector {
   private readonly samplesPerPeak: number
   private readonly peaks: number[] = []
@@ -30,7 +30,7 @@ export class PeakCollector {
   }
 
   private closePeak() {
-    this.peaks.push(Math.min(255, Math.round((this.max / 32768) * 255)))
+    this.peaks.push(encodePeak(this.max / 32768))
     this.max = 0
     this.count = 0
   }

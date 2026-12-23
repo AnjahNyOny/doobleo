@@ -11,7 +11,7 @@ const pcm = (samples: number[]) => {
 test('garde l’amplitude la plus forte de chaque intervalle', () => {
   const collector = new PeakCollector(400) // 4 échantillons par pic
   collector.push(pcm([0, 100, -32768, 5, 0, 0, 0, 0, 16384]))
-  assert.deepEqual([...collector.finish()], [255, 0, 128])
+  assert.deepEqual([...collector.finish()], [255, 0, 180])
 })
 
 test('le découpage du flux ne change pas le résultat', () => {

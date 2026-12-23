@@ -80,7 +80,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
   let voiceBuffer: AudioBuffer | null = null
   let voiceSource: AudioBufferSourceNode | null = null
 
-  let segmentEndTimer: ReturnType<typeof setTimeout> | null = null
+  let segmentTimer: ReturnType<typeof setInterval> | null = null
 
   const initContext = () => {
     if (!audioContext.value && typeof window !== 'undefined') {
@@ -115,110 +115,203 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
 
   const loadVocalsTrack = async (url: string) => {
     vocalsBuffer = await loadTrack(url)
+    return vocalsBuffer
   }
 
-  const loadVoiceTrack = async (blob: Blob) => {
+  /** Décode la prise d'un joueur et la garde pour la réécoute. */
+  const loadVoiceTrack = async (blob: Blob): Promise<AudioBuffer | null> => {
     initContext()
-    if (!audioContext.value) return
+    if (!audioContext.value) return null
     try {
-      const arrayBuffer = await blob.arrayBuffer()
-      voiceBuffer = await audioContext.value.decodeAudioData(arrayBuffer)
+      voiceBuffer = await audioContext.value.decodeAudioData(await blob.arrayBuffer())
     } catch (e) {
       console.warn('Failed to load Voice track via decodeAudioData:', e)
+      voiceBuffer = null
     }
+    return voiceBuffer
   }
 
   const clearVoiceTrack = () => {
     voiceBuffer = null
   }
 
-  const playSegment = (
-    startMs: number,
-    endMs: number,
-    recording: boolean = false,
-    onEndedCallback?: () => void
+  // ─── LECTURE D'UN EXTRAIT ──────────────────────────────────────────────────
+  // La vidéo met un temps variable à démarrer : on attend qu'elle bouge vraiment, puis on
+  // programme le son pour qu'il tombe exactement sur l'image.
+
+  let segmentId = 0
+  let detachStallHandlers: (() => void) | null = null
+
+  const seekAndWait = async (video: HTMLVideoElement, ms: number) => {
+    if (Math.abs(video.currentTime * 1000 - ms) < 1 && !video.seeking) return
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timeout)
+        video.removeEventListener('seeked', done)
+        resolve()
+      }
+      const timeout = setTimeout(done, 3000)
+      video.addEventListener('seeked', done)
+      video.currentTime = ms / 1000
+    })
+  }
+
+  /** Instant (performance.now) où la vidéo est passée, ou passera, à la position 0. */
+  const findVideoOrigin = (video: HTMLVideoElement) =>
+    new Promise<number>((resolve) => {
+      const from = video.currentTime
+      let frames = 0
+      let handle = 0
+      const hasFrameCallback = 'requestVideoFrameCallback' in video
+      const finish = (origin: number) => {
+        clearInterval(poll)
+        if (hasFrameCallback) video.cancelVideoFrameCallback(handle)
+        resolve(origin)
+      }
+      const onFrame = (_now: number, frame: VideoFrameCallbackMetadata) => {
+        // La première image affichée peut être celle d'avant le départ
+        if (++frames >= 2 && frame.mediaTime > from) {
+          finish(frame.expectedDisplayTime - frame.mediaTime * 1000)
+        } else handle = video.requestVideoFrameCallback(onFrame)
+      }
+      if (hasFrameCallback) handle = video.requestVideoFrameCallback(onFrame)
+      // Navigateur sans cette fonction, ou onglet masqué
+      const patience = hasFrameCallback ? 0.4 : 0.03
+      const poll = setInterval(() => {
+        if (video.currentTime > from + patience) {
+          finish(performance.now() - video.currentTime * 1000)
+        }
+      }, 10)
+      setTimeout(() => finish(performance.now() - video.currentTime * 1000), 4000)
+    })
+
+  /**
+   * Programme une piste pour que sa position `bufferMs` s'entende quand la vidéo passe à `videoMs`.
+   */
+  const scheduleTrack = (
+    buffer: AudioBuffer | null,
+    origin: number,
+    at: { videoMs: number; bufferMs: number; endMs: number },
+    volume = 1
   ) => {
+    const ctx = audioContext.value
+    if (!ctx || !buffer) return null
+    // Un casque Bluetooth restitue le son en retard : on l'envoie d'autant plus tôt
+    const latencyMs = Math.min(400, (ctx.outputLatency || ctx.baseLatency || 0) * 1000)
+    const delayMs = origin + at.videoMs - latencyMs - performance.now()
+    // Déjà passé : on prend la piste en cours de route
+    const lateMs = Math.max(0, -delayMs)
+    const offsetMs = at.bufferMs + lateMs
+    const durationMs = at.endMs - at.videoMs - lateMs
+    if (durationMs <= 0 || offsetMs / 1000 >= buffer.duration) return null
+
+    const source = ctx.createBufferSource()
+    source.buffer = buffer
+    const gain = ctx.createGain()
+    gain.gain.value = volume
+    source.connect(gain).connect(ctx.destination)
+    source.start(
+      ctx.currentTime + Math.max(0, delayMs) / 1000,
+      Math.max(0, offsetMs) / 1000,
+      durationMs / 1000
+    )
+    return source
+  }
+
+  /**
+   * Joue un extrait de la scène.
+   * - `listen` : la scène d'origine
+   * - `record` : l'ambiance seule, pour ne pas reprendre la voix d'origine au micro
+   * - `review` : l'ambiance et la prise chargée par `loadVoiceTrack`
+   */
+  const playSegment = async (options: {
+    startMs: number
+    endMs: number
+    mode: 'listen' | 'record' | 'review'
+    /** Position du début de la prise dans la scène (mode `review`). */
+    voiceStartMs?: number
+    /** Reçoit l'instant (performance.now) où la vidéo est passée à `startMs`. */
+    onStart?: (at: number) => void
+    onEnd?: () => void
+  }) => {
+    const video = videoElement.value
+    if (!video) return
+    const { startMs, endMs, mode, voiceStartMs = startMs } = options
+
+    pause()
+    const id = ++segmentId
     initContext()
-    if (!videoElement.value) return
-
-    stopAudioSources()
-    if (segmentEndTimer) {
-      clearTimeout(segmentEndTimer)
-      segmentEndTimer = null
-    }
-
     isFullPlayback = false
-    isRecordingMode.value = recording
-    const startTimeSec = Math.max(0, startMs / 1000)
-    const durationSec = Math.max(0.3, (endMs - startMs) / 1000)
+    isRecordingMode.value = mode === 'record'
+    isPlaying.value = true
 
-    videoElement.value.currentTime = startTimeSec
+    // Sans les deux pistes séparées, la scène d'origine vient de la vidéo elle-même
+    const hasBothTracks = !!meBuffer && !!vocalsBuffer
+    video.muted = mode !== 'listen' || hasBothTracks
 
-    // Si on a des pistes audio séparées (Web Audio API)
-    if (meBuffer || vocalsBuffer) {
-      // On mute la vidéo si on a TOUTES les pistes nécessaires,
-      // ou si on est en mode enregistrement (pour éviter que le micro capte le son)
-      const hasFullSeparation = meBuffer && vocalsBuffer
-      videoElement.value.muted = recording || !!hasFullSeparation
-
-      if (audioContext.value) {
-        // M&E : inutile si la vidéo joue déjà sa bande originale complète
-        if (meBuffer && videoElement.value.muted) {
-          meSource = audioContext.value.createBufferSource()
-          meSource.buffer = meBuffer
-
-          meGainNode = audioContext.value.createGain()
-          meGainNode.gain.value = 1
-
-          meSource.connect(meGainNode)
-          meGainNode.connect(audioContext.value.destination)
-
-          meSource.start(0, startTimeSec, durationSec)
-        }
-
-        // Vocals track (seulement si pas en enregistrement)
-        if (vocalsBuffer && !recording) {
-          vocalsSource = audioContext.value.createBufferSource()
-          vocalsSource.buffer = vocalsBuffer
-          vocalsSource.connect(audioContext.value.destination)
-          vocalsSource.start(0, startTimeSec, durationSec)
-        }
-
-        // Voice track (review)
-        if (voiceBuffer && !recording) {
-          voiceSource = audioContext.value.createBufferSource()
-          voiceSource.buffer = voiceBuffer
-          voiceSource.connect(audioContext.value.destination)
-          voiceSource.start(0, 0, durationSec)
-        }
+    const startTracks = (origin: number) => {
+      const range = { videoMs: startMs, bufferMs: startMs, endMs }
+      if (mode !== 'listen' || hasBothTracks) meSource = scheduleTrack(meBuffer, origin, range)
+      if (mode === 'listen' && hasBothTracks) {
+        vocalsSource = scheduleTrack(vocalsBuffer, origin, range)
       }
-    } else {
-      // Fallback si pas de pistes séparées :
-      // En écoute de référence -> on unmute la vidéo originale pour entendre les voix
-      // En enregistrement -> on mute la vidéo pour que le micro n'attrape pas la voix d'origine
-      videoElement.value.muted = recording
+      if (mode === 'review') {
+        // La prise peut commencer un peu avant l'extrait
+        const bufferMs = Math.max(0, startMs - voiceStartMs)
+        const videoMs = Math.max(startMs, voiceStartMs)
+        voiceSource = scheduleTrack(voiceBuffer, origin, { videoMs, bufferMs, endMs }, 1.5)
+      }
     }
 
-    videoElement.value
-      .play()
-      .then(() => {
-        isPlaying.value = true
-      })
-      .catch((err) => {
-        console.warn('Erreur lecture vidéo:', err)
-      })
-
-    segmentEndTimer = setTimeout(() => {
+    try {
+      await seekAndWait(video, startMs)
+      if (id !== segmentId) return
+      await video.play()
+      const origin = await findVideoOrigin(video)
+      if (id !== segmentId) return
+      startTracks(origin)
+      options.onStart?.(origin + startMs)
+    } catch (err) {
+      if (id !== segmentId) return
+      console.warn('Erreur lecture vidéo:', err)
       pause()
-      if (onEndedCallback) {
-        onEndedCallback()
-      }
-    }, durationSec * 1000)
+      options.onEnd?.()
+      return
+    }
+
+    // Réseau lent : si l'image s'arrête, le son aussi, puis on se recale
+    const onWaiting = () => stopAudioSources()
+    const onPlaying = async () => {
+      stopAudioSources()
+      const origin = await findVideoOrigin(video)
+      if (id === segmentId) startTracks(origin)
+    }
+    video.addEventListener('waiting', onWaiting)
+    video.addEventListener('playing', onPlaying)
+    detachStallHandlers = () => {
+      video.removeEventListener('waiting', onWaiting)
+      video.removeEventListener('playing', onPlaying)
+    }
+
+    segmentTimer = setInterval(() => {
+      if (video.currentTime * 1000 < endMs && !video.ended) return
+      pause()
+      options.onEnd?.()
+    }, 15)
+  }
+
+  const stopSegment = () => {
+    segmentId++
+    if (segmentTimer) clearInterval(segmentTimer)
+    segmentTimer = null
+    detachStallHandlers?.()
+    detachStallHandlers = null
   }
 
   const play = () => {
     initContext()
     if (!videoElement.value) return
+    stopSegment()
     stopAudioSources()
     isFullPlayback = true
 
@@ -254,10 +347,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
       videoElement.value.muted = true
     }
     stopAudioSources()
-    if (segmentEndTimer) {
-      clearTimeout(segmentEndTimer)
-      segmentEndTimer = null
-    }
+    stopSegment()
     isPlaying.value = false
     isRecordingMode.value = false
   }
@@ -269,10 +359,7 @@ export const usePlaybackSync = (videoElement: Ref<HTMLVideoElement | null>) => {
       videoElement.value.muted = true
     }
     stopAudioSources()
-    if (segmentEndTimer) {
-      clearTimeout(segmentEndTimer)
-      segmentEndTimer = null
-    }
+    stopSegment()
     isPlaying.value = false
     isRecordingMode.value = false
   }
