@@ -8,77 +8,109 @@ import { useDb } from '../utils/db'
 import { scenes, sceneWaveforms } from '../db/schema/index'
 import { extractKeyFromUrl, generateDownloadPresignedUrl } from '../utils/s3'
 import { downloadFile } from '../utils/mixer'
-import { PeakCollector } from '../utils/peaks'
-import { PEAKS_PER_SECOND } from '../../shared/utils/rythmo'
+import { computePeaks } from '../utils/peaks'
+import { VOICE_FRAME_MS, VOICE_SAMPLE_RATE, createVoiceDetector } from '../utils/voiceDetector'
 
-const SAMPLE_RATE = 8000
-// À changer si le format des pics change, pour recalculer ceux déjà en base
-const ENCODING = 'v2'
+// À changer si l'analyse change, pour recalculer celles déjà en base
+const VERSION = 'v3'
 const TIMEOUT_MS = 2 * 60_000
 
 export interface Waveform {
-  peaks: string // un octet par pic, en base64
+  peaks: string // un octet par centième de seconde, en base64
+  speech: string // probabilité de parole, un octet par trame, en base64
+  frameMs: number
   durationMs: number
 }
 
-const analyse = (file: string) =>
-  new Promise<Waveform>((resolve, reject) => {
-    const args = ['-v', 'error', '-i', file, '-vn', '-ac', '1', '-ar', `${SAMPLE_RATE}`]
+/** Son du fichier, en 16 bits mono. */
+const readAudio = (file: string) =>
+  new Promise<Buffer>((resolve, reject) => {
+    const args = ['-v', 'error', '-i', file, '-vn', '-ac', '1', '-ar', `${VOICE_SAMPLE_RATE}`]
     const child = spawn(ffmpegPath || 'ffmpeg', [...args, '-f', 's16le', 'pipe:1'], {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: TIMEOUT_MS,
     })
-    const collector = new PeakCollector(SAMPLE_RATE)
-    child.stdout.on('data', (chunk: Buffer) => collector.push(chunk))
+    const chunks: Buffer[] = []
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
     child.on('error', reject)
     child.on('close', (exitCode) => {
-      const peaks = collector.finish()
-      if (exitCode !== 0 || peaks.length === 0) {
-        reject(new Error(`Analyse audio impossible (code ${exitCode})`))
-        return
-      }
-      const durationMs = Math.round((peaks.length / PEAKS_PER_SECOND) * 1000)
-      resolve({ peaks: peaks.toString('base64'), durationMs })
+      if (exitCode === 0 && chunks.length > 0) resolve(Buffer.concat(chunks))
+      else reject(new Error(`Analyse audio impossible (code ${exitCode})`))
     })
   })
 
-// Le FFmpeg embarqué plante quand il ouvre lui-même une adresse web : on télécharge d'abord
-const downloadAndAnalyse = async (url: string) => {
+const loadDetector = async () => {
+  const weights = await useStorage('assets:server').getItemRaw<Uint8Array>('silero-vad.bin')
+  if (!weights) throw new Error('Détecteur de parole introuvable')
+  return createVoiceDetector(weights)
+}
+
+const analyse = async (url: string): Promise<Waveform> => {
+  // Le FFmpeg embarqué plante quand il ouvre lui-même une adresse web : on télécharge d'abord
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'doobleo-onde-'))
   try {
     const file = path.join(tmpDir, 'source')
     await downloadFile(url, file)
-    return await analyse(file)
+    const audio = await readAudio(file)
+    const pcm = new Int16Array(audio.length >> 1)
+    for (let i = 0; i < pcm.length; i++) pcm[i] = audio.readInt16LE(i * 2)
+
+    const speech = await (await loadDetector()).analyse(pcm)
+    return {
+      peaks: computePeaks(pcm, VOICE_SAMPLE_RATE).toString('base64'),
+      speech: Buffer.from(speech.map((p) => Math.round(p * 255))).toString('base64'),
+      frameMs: VOICE_FRAME_MS,
+      durationMs: Math.round((pcm.length / VOICE_SAMPLE_RATE) * 1000),
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 }
+
+const signUrl = (url: string) =>
+  url.includes('.r2.cloudflarestorage.com')
+    ? generateDownloadPresignedUrl(extractKeyFromUrl(url))
+    : url
 
 const loadOrCompute = async (sceneId: string): Promise<Waveform | null> => {
   const db = useDb()
   const [scene] = await db.select().from(scenes).where(eq(scenes.id, sceneId)).limit(1)
   if (!scene) return null
 
-  const audioUrl = scene.audioVocalsUrl || scene.videoUrl
-  const source = `${ENCODING}|${audioUrl}`
+  const urls = [scene.audioVocalsUrl, scene.videoUrl].filter((url) => !!url) as string[]
+  const source = [VERSION, ...urls].join('|')
   const [saved] = await db.select().from(sceneWaveforms).where(eq(sceneWaveforms.sceneId, sceneId))
-  if (saved?.source === source) return { peaks: saved.peaks, durationMs: saved.durationMs }
+  if (saved?.source === source && saved.speech) {
+    const { peaks, speech, durationMs } = saved
+    return { peaks, speech, durationMs, frameMs: VOICE_FRAME_MS }
+  }
 
-  const url = audioUrl.includes('.r2.cloudflarestorage.com')
-    ? await generateDownloadPresignedUrl(extractKeyFromUrl(audioUrl))
-    : audioUrl
-  const waveform = await downloadAndAnalyse(url)
+  let waveform: Waveform | null = null
+  for (const url of urls) {
+    try {
+      waveform = await analyse(await signUrl(url))
+      break
+    } catch (err) {
+      // Piste de voix supprimée ou illisible : le son de la vidéo suffit
+      if (url === urls.at(-1)) throw err
+      console.warn(`Piste de voix inutilisable pour la scène ${sceneId} :`, err)
+    }
+  }
+  if (!waveform) return null
+
+  const { peaks, speech, durationMs } = waveform
+  const values = { source, peaks, speech, durationMs }
   await db
     .insert(sceneWaveforms)
-    .values({ sceneId, source, ...waveform })
-    .onConflictDoUpdate({ target: sceneWaveforms.sceneId, set: { source, ...waveform } })
+    .values({ sceneId, ...values })
+    .onConflictDoUpdate({ target: sceneWaveforms.sceneId, set: values })
   return waveform
 }
 
 // Plusieurs joueurs ouvrent le studio en même temps : un seul calcul par scène
 const running = new Map<string, Promise<Waveform | null>>()
 
-/** Forme d'onde de la voix originale, calculée à la première demande puis gardée en base. */
+/** Analyse de la voix originale, calculée à la première demande puis gardée en base. */
 export const getWaveform = (sceneId: string) => {
   const existing = running.get(sceneId)
   if (existing) return existing

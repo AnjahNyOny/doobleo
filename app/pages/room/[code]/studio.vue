@@ -55,8 +55,19 @@ const lines = ref<Line[]>((roomInfo.value?.scene?.lines as Line[]) || [])
 const activeLine = computed<Line | undefined>(() => lines.value[activeLineIndex.value])
 
 // Voix originale : elle donne le rythme du texte et les bornes de chaque extrait
-const vocalPeaks = shallowRef<number[] | null>(null)
-const timings = computed(() => timeLines(lines.value, vocalPeaks.value))
+const voice = shallowRef<VoiceTrack | null>(null)
+const timings = computed(() => timeLines(lines.value, voice.value))
+// Seuls les passages parlés sont dessinés en entier : la musique ne doit pas passer pour du texte
+const voicePeaks = computed(() => {
+  if (!voice.value) return null
+  const { peaks, speech, frameMs } = voice.value
+  const msPerPeak = 1000 / PEAKS_PER_SECOND
+  return peaks.map((peak, i) => {
+    const frame = Math.floor((i * msPerPeak) / frameMs)
+    const isSpoken = Math.max(speech[frame] ?? 0, speech[frame + 1] ?? 0) > 0.35
+    return isSpoken ? peak : peak * 0.1
+  })
+})
 const activeWindow = computed(() =>
   activeLine.value ? timings.value.get(activeLine.value.id)?.window : undefined
 )
@@ -129,21 +140,23 @@ const initUnassignedIntervals = (roomState: any) => {
   setUnassignedIntervals(unassignedIntervals)
 }
 
-const loadPeaks = async (sceneId: string) => {
-  const { peaks } = await $fetch(`/api/scenes/${sceneId}/waveform`)
-  return decodePeaks(peaks)
+const loadVoice = async (sceneId: string) => {
+  try {
+    voice.value = decodeVoice(await $fetch(`/api/scenes/${sceneId}/waveform`))
+  } catch (err) {
+    console.warn('Voix originale non analysée, le texte suit le créneau', err)
+  }
 }
 
 onMounted(async () => {
   const scene = roomInfo.value?.scene
   if (!scene) return
-  const [vocals, peaks] = await Promise.all([
+  await Promise.all([
     scene.audioVocalsUrl ? loadVocalsTrack(scene.audioVocalsUrl) : null,
-    loadPeaks(scene.id).catch(() => null),
     scene.audioMeUrl ? loadMeTrack(scene.audioMeUrl) : null,
+    loadVoice(scene.id),
     requestPermission(),
   ])
-  vocalPeaks.value = peaks ?? (vocals ? peaksFromBuffer(vocals) : null)
   isStudioReady.value = true
 })
 
@@ -596,7 +609,7 @@ const leaveStudio = () => {
       <StudioRythmoBand
         :lines="lines"
         :timings="timings"
-        :peaks="vocalPeaks"
+        :peaks="voicePeaks"
         :take="takeWave"
         :characters="roomInfo?.scene?.characters ?? []"
         :my-char-ids="myCharIds"

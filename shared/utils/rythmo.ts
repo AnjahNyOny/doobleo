@@ -8,8 +8,14 @@ const FRAME_MS = 1000 / PEAKS_PER_SECOND
 // Racine carrée : les voix faibles gardent assez de nuances sur un seul octet
 export const encodePeak = (amplitude: number) =>
   Math.min(255, Math.round(Math.sqrt(Math.max(0, amplitude)) * 255))
-export const decodePeaks = (base64: string): number[] =>
-  Array.from(atob(base64), (c) => (c.charCodeAt(0) / 255) ** 2)
+const decodeBytes = (base64: string) => Array.from(atob(base64), (c) => c.charCodeAt(0) / 255)
+
+/** Lit l'analyse envoyée par le serveur (un octet par valeur, en base64). */
+export const decodeVoice = (stored: { peaks: string; speech: string; frameMs: number }) => ({
+  peaks: decodeBytes(stored.peaks).map((v) => v ** 2),
+  speech: decodeBytes(stored.speech),
+  frameMs: stored.frameMs,
+})
 
 export interface TimedLine {
   id: string
@@ -37,61 +43,113 @@ export interface LineTiming {
   window: Span
 }
 
-const SEARCH_MARGIN_MS = 200 // le créneau peut être un peu trop court
-const LEAD_MS = 400
-const MERGE_GAP_MS = 150
-const MIN_RUN_MS = 70
-const MIN_CUT_GAP_MS = 60
-const MIN_LEVEL = 0.004 // en dessous, c'est du silence
-
-const length = (s: Span) => s.endMs - s.startMs
-
-/** Passages où une voix se détache du fond, ou null si rien ne se détache. */
-export const findVoice = (peaks: number[], span: Span): Span[] | null => {
-  const first = Math.max(0, Math.floor(span.startMs / FRAME_MS))
-  const last = Math.min(peaks.length, Math.ceil(span.endMs / FRAME_MS))
-  if (last - first < 5) return null
-
-  const levels: number[] = []
-  for (let i = first; i < last; i++)
-    levels.push(Math.max(...peaks.slice(Math.max(0, i - 2), i + 3)))
-  const sorted = [...levels].sort((a, b) => a - b)
-  const floor = sorted[Math.floor(sorted.length * 0.1)]!
-  const top = sorted[Math.floor(sorted.length * 0.95)]!
-  if (top < MIN_LEVEL) return null
-  // Musique ou bruit continu : impossible de distinguer la voix
-  if (floor > top * 0.4) return null
-  const threshold = Math.max(MIN_LEVEL, floor + (top - floor) * 0.12)
-
-  const runs: Span[] = []
-  levels.forEach((level, i) => {
-    if (level < threshold) return
-    const startMs = (first + i) * FRAME_MS
-    const previous = runs.at(-1)
-    if (previous && startMs - previous.endMs < MIN_CUT_GAP_MS) previous.endMs = startMs + FRAME_MS
-    else runs.push({ startMs, endMs: startMs + FRAME_MS })
-  })
-  const kept = runs.filter((r) => length(r) >= MIN_RUN_MS)
-  return kept.length > 0 ? kept : null
+/** Analyse du son d'une scène, faite une fois par le serveur. */
+export interface VoiceTrack {
+  /** Probabilité de parole (0 à 1), trame par trame. */
+  speech: number[]
+  frameMs: number
+  /** Amplitude, un pic par centième de seconde. */
+  peaks: number[]
 }
 
-/** Sépare deux répliques dont les créneaux se chevauchent, de préférence dans un silence. */
-const findCut = (peaks: number[], a: Span, b: Span) => {
-  const middle = (b.startMs + a.endMs) / 2
-  const runs = findVoice(peaks, { startMs: a.startMs, endMs: b.endMs }) ?? []
-  let cut = middle
+const LEAD_MS = 400
+const MERGE_GAP_MS = 150
+const MIN_RUN_MS = 90
+const MAX_DRIFT_MS = 700 // la parole peut déborder un peu du créneau prévu
+const SLOT_MARGIN_MS = 200
+const MAX_CHARS_PER_SEC = 40
+
+const length = (s: Span) => s.endMs - s.startMs
+const overlap = (a: Span, b: Span) =>
+  Math.max(0, Math.min(a.endMs, b.endMs) - Math.max(a.startMs, b.startMs))
+const clip = (a: Span, b: Span): Span => ({
+  startMs: Math.max(a.startMs, b.startMs),
+  endMs: Math.min(a.endMs, b.endMs),
+})
+
+/** Passages parlés de la scène. */
+export const findSpeech = ({ speech, frameMs }: VoiceTrack): Span[] => {
+  const runs: Span[] = []
+  let isSpeaking = false
+  speech.forEach((probability, i) => {
+    // Deux seuils : une syllabe faible au milieu d'une phrase ne la coupe pas
+    isSpeaking = probability > (isSpeaking ? 0.35 : 0.5)
+    if (!isSpeaking) return
+    const startMs = i * frameMs
+    const previous = runs.at(-1)
+    if (previous && startMs - previous.endMs < 80) previous.endMs = startMs + frameMs
+    else runs.push({ startMs, endMs: startMs + frameMs })
+  })
+  return runs.filter((r) => length(r) >= MIN_RUN_MS)
+}
+
+/** Retire la marge de chaque côté, en gardant au moins le milieu. */
+const shrink = (line: Span, padding: number): Span => {
+  const inset = Math.min(padding, Math.max(0, (length(line) - 300) / 2))
+  return { startMs: line.startMs + inset, endMs: line.endMs - inset }
+}
+
+/**
+ * Silence ajouté autour des répliques au montage (souvent 1 s, parfois rien) : on garde la valeur
+ * pour laquelle les créneaux ressemblent le plus aux passages parlés.
+ */
+export const estimatePadding = (lines: Span[], runs: Span[], frameMs = 32) => {
+  const lastMs = Math.max(0, ...lines.map((l) => l.endMs))
+  const paint = (spans: Span[]) => {
+    const frames = new Uint8Array(Math.ceil(lastMs / frameMs))
+    for (const s of spans) {
+      frames.fill(1, Math.round(s.startMs / frameMs), Math.round(s.endMs / frameMs))
+    }
+    return frames
+  }
+  const allowed = paint(lines)
+  const spoken = paint(runs)
+  let best = 0
+  let bestScore = -1
+  for (let padding = 0; padding <= 1200; padding += 100) {
+    const covered = paint(lines.map((l) => shrink(l, padding)))
+    let score = 0
+    allowed.forEach((isAllowed, i) => (score += isAllowed && covered[i] === spoken[i] ? 1 : 0))
+    if (score > bestScore) {
+      bestScore = score
+      best = padding
+    }
+  }
+  return best
+}
+
+/** Limite entre deux répliques qui se suivent : un silence si possible, sinon l'instant le plus faible. */
+const findCut = (a: Span, b: Span, runs: Span[], peaks: number[]) => {
+  const from = Math.min(a.endMs, b.startMs)
+  const to = Math.max(a.endMs, b.startMs)
+  const middle = (from + to) / 2
+  let cut = -1
   let best = 0
   for (let i = 1; i < runs.length; i++) {
     const gap = { startMs: runs[i - 1]!.endMs, endMs: runs[i]!.startMs }
-    const center = (gap.startMs + gap.endMs) / 2
-    if (center < b.startMs || center > a.endMs) continue
-    const score = length(gap) - 0.3 * Math.abs(center - middle)
+    // Distance entre le silence et la limite prévue
+    const distance = Math.max(0, gap.startMs - to, from - gap.endMs)
+    if (distance > 500) continue
+    const score = Math.min(400, length(gap)) + 100 - distance
     if (score > best) {
       best = score
-      cut = center
+      cut = Math.min(gap.endMs, Math.max(gap.startMs, middle))
+      // Au milieu du silence, sauf s'il est long : la limite prévue compte alors davantage
+      if (length(gap) < 600) cut = (gap.startMs + gap.endMs) / 2
     }
   }
-  return cut
+  if (cut >= 0) return cut
+
+  let quietest = Infinity
+  const center = Math.round(middle / FRAME_MS)
+  for (let i = Math.max(3, center - 25); i <= center + 25; i++) {
+    const level = peaks.slice(i - 3, i + 4).reduce((sum, p) => sum + p, 0)
+    if (level < quietest) {
+      quietest = level
+      cut = i * FRAME_MS
+    }
+  }
+  return cut >= 0 ? cut : middle
 }
 
 const countSyllables = (word: string) => {
@@ -175,38 +233,56 @@ export const placeWords = (text: string, voice: Span[]): TimedWord[] => {
 }
 
 /** Calage de toutes les répliques d'une scène sur la voix originale. */
-export const timeLines = (lines: TimedLine[], peaks: number[] | null): Map<string, LineTiming> => {
-  const sorted = [...lines].sort((a, b) => a.startMs - b.startMs)
-  const spans = sorted.map((l) => ({
-    startMs: Math.max(0, l.startMs - SEARCH_MARGIN_MS),
-    endMs: l.endMs + SEARCH_MARGIN_MS,
-  }))
+export const timeLines = (
+  lines: TimedLine[],
+  voice: VoiceTrack | null
+): Map<string, LineTiming> => {
+  const runs = voice ? findSpeech(voice) : []
+  const padding = runs.length > 0 ? estimatePadding(lines, runs) : 0
+  const items = lines
+    .map((line) => ({ line, core: shrink(line, padding), from: 0, to: Infinity }))
+    .sort((a, b) => a.core.startMs - b.core.startMs)
 
-  if (peaks) {
-    for (let i = 1; i < spans.length; i++) {
-      const a = spans[i - 1]!
-      const b = spans[i]!
+  if (voice && runs.length > 0) {
+    for (let i = 1; i < items.length; i++) {
+      const a = items[i - 1]!
+      const b = items[i]!
       // Répliques dites ensemble : rien à séparer
-      if (b.startMs >= a.endMs || b.startMs - a.startMs < 300 || b.endMs <= a.endMs) continue
-      const cut = findCut(peaks, a, b)
-      a.endMs = cut
-      b.startMs = cut
+      const shorter = Math.min(length(a.core), length(b.core))
+      if (overlap(a.core, b.core) > shorter * 0.5) continue
+      a.to = b.from = findCut(a.core, b.core, runs, voice.peaks)
     }
   }
 
   return new Map(
-    sorted.map((line, i) => {
-      const voice = peaks && findVoice(peaks, spans[i]!)
-      const words = placeWords(line.text, voice ?? [{ startMs: line.startMs, endMs: line.endMs }])
+    items.map(({ line, core, from, to }) => {
+      const bounds = clip(
+        { startMs: core.startMs - MAX_DRIFT_MS, endMs: core.endMs + MAX_DRIFT_MS },
+        { startMs: from, endMs: to }
+      )
+      const candidates = runs.map((r) => clip(r, bounds)).filter((r) => length(r) >= 60)
+      // Un soupir ou un cri isolé dans la marge n'est pas le texte
+      const near = { startMs: core.startMs - 150, endMs: core.endMs + 150 }
+      const spoken = candidates.filter((r) => overlap(r, near) > 0)
+
+      // Trop court pour ce texte (chuchotement, voix couverte) : mieux vaut le créneau prévu
+      const spokenMs = spoken.reduce((sum, r) => sum + length(r), 0)
+      const isPlausible = spokenMs > 0 && line.text.length / (spokenMs / 1000) <= MAX_CHARS_PER_SEC
+
+      const words = placeWords(line.text, isPlausible ? spoken : [core])
       const speech = {
-        startMs: words[0]?.startMs ?? line.startMs,
-        endMs: words.at(-1)?.endMs ?? line.endMs,
+        startMs: words[0]?.startMs ?? core.startMs,
+        endMs: words.at(-1)?.endMs ?? core.endMs,
       }
+      const slot = clip(
+        { startMs: line.startMs - SLOT_MARGIN_MS, endMs: line.endMs + SLOT_MARGIN_MS },
+        { startMs: from, endMs: to }
+      )
       const window = {
         startMs: Math.max(0, Math.round(speech.startMs - LEAD_MS)),
         endMs: Math.round(speech.endMs + LEAD_MS),
       }
-      return [line.id, { words, speech, slot: spans[i]!, window }]
+      return [line.id, { words, speech, slot, window }]
     })
   )
 }
