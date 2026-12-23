@@ -10,7 +10,7 @@ import {
 } from '../services/queue'
 import { closeRoomStore, forgetExpiredRooms } from '../services/roomStore'
 import { getWaveform } from '../services/waveform'
-import { decodePeaks, timeLines } from '../../shared/utils/rythmo'
+import { decodeVoice, timeLines } from '../../shared/utils/rythmo'
 import { onMixSettled } from '../services/socketManager'
 
 const runMix = async (data: MixJobData) => {
@@ -25,7 +25,7 @@ const runMix = async (data: MixJobData) => {
     console.warn('Mixage avec les créneaux bruts :', err)
     return null
   })
-  const timings = waveform && timeLines(sceneLines, decodePeaks(waveform.peaks))
+  const timings = waveform && timeLines(sceneLines, decodeVoice(waveform))
   const slots = sceneLines.map((line) => ({ ...line, ...timings?.get(line.id)?.slot }))
   return processMixJob(data, scene, slots)
 }

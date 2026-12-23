@@ -55,6 +55,7 @@ export const sceneWaveforms = pgTable('scene_waveforms', {
     .references(() => scenes.id, { onDelete: 'cascade' }),
   source: text('source').notNull(), // format et URL analysés : si l'un change, on recalcule
   peaks: text('peaks').notNull(), // un octet par pic, en base64
+  speech: text('speech'), // probabilité de parole, un octet par trame, en base64
   durationMs: integer('duration_ms').notNull(),
 })
 
