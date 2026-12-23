@@ -17,9 +17,10 @@ export default defineNitroPlugin((nitroApp) => {
       if (server) {
         const io = new SocketServer(server, {
           cors: {
-            origin: '*', // En production, restreindre à l'URL front-end
+            origin: '*', // Sans risque : aucun cookie n'est lu ici, chaque connexion présente un billet signé
             methods: ['GET', 'POST'],
           },
+          maxHttpBufferSize: 256 * 1024,
         })
 
         global.__io = io

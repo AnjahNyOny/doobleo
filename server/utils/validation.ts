@@ -20,9 +20,9 @@ export const loginSchema = z.object({
 export const guestSchema = z.object({
   username: z
     .string()
-    .min(2, 'Le pseudo doit contenir au moins 2 caractères')
-    .max(20, 'Le pseudo ne peut pas dépasser 20 caractères')
-    .regex(/^[a-zA-Z0-9_-]+$/, 'Caractères invalides dans le pseudo'),
+    .trim()
+    .min(1, 'Veuillez entrer un pseudo')
+    .max(20, 'Le pseudo ne peut pas dépasser 20 caractères'),
 })
 
 export const updateProfileSchema = z.object({

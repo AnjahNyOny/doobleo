@@ -24,9 +24,8 @@ const code = route.params.code as string
 
 const { joinRoom, listen, emit, disconnect } = useSocket()
 
-const { loggedIn, user } = useUserSession()
-const userId = ref('')
-const username = ref('')
+const { player } = usePlayer()
+const userId = computed(() => player.value?.id ?? '')
 
 // ─── INITIALISATION ────────────────────────────────────────────────────────
 const { data: roomInfo } = await useFetch(`/api/rooms/${code}`)
@@ -35,19 +34,12 @@ if (!roomInfo.value) {
 }
 
 onMounted(() => {
-  if (loggedIn.value && user.value) {
-    userId.value = user.value.id
-    username.value = user.value.username
-  } else {
-    userId.value = sessionStorage.getItem('guestId') || ''
-    username.value = sessionStorage.getItem('guestName') || ''
-  }
-
-  if (!userId.value) {
-    router.push('/')
+  if (!player.value) {
+    // Arrivé par un lien : on choisit d'abord un pseudo, le code est gardé
+    router.push({ path: '/', query: { salon: code } })
     return
   }
-  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
+  joinRoom({ roomCode: code })
 })
 
 // ─── AUDIO & VIDEO SYNC ────────────────────────────────────────────────────
@@ -495,12 +487,11 @@ const handleEnd = async () => {
       const line = lines.value.find((l) => l.id === lineId)
       if (!line) continue
 
-      const filename = `rec_${code}_${userId.value}_${lineId}.webm`
       const { presignedUrl, key } = await $fetch<{ presignedUrl: string; key: string }>(
         '/api/recordings/upload',
         {
           method: 'POST',
-          body: { filename, contentType: blob.type },
+          body: { roomCode: code, contentType: blob.type, size: blob.size },
         }
       )
 
@@ -517,7 +508,7 @@ const handleEnd = async () => {
     }
 
     // Notifier le salon avec tous les chunks
-    emit('audio_uploaded_chunks', { roomCode: code, userId: userId.value, chunks })
+    emit('audio_uploaded_chunks', { roomCode: code, chunks })
     clearTakes()
 
     router.push(`/room/${code}/playback`)

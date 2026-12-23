@@ -15,6 +15,10 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 404, message: 'Salon introuvable.' })
   }
 
+  if (room.expiresAt && room.expiresAt < new Date()) {
+    throw createError({ statusCode: 410, message: 'Ce salon a expiré. Créez-en un nouveau.' })
+  }
+
   // Si pas de scène, on renvoie juste la room
   if (!room.sceneId) {
     return {

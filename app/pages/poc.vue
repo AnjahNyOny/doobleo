@@ -2,7 +2,7 @@
 // NOTE: Cette page est un PoC de développement. Elle ne sera pas dans le produit final.
 import { ref, onUnmounted, computed, watch } from 'vue'
 
-definePageMeta({ title: 'PoC Multimédia — Doobleo' })
+definePageMeta({ title: 'PoC Multimédia — Doobleo', middleware: 'admin' })
 
 const { data: scenes } = await useFetch('/api/admin/scenes')
 const publishedScenes = computed(() => scenes.value?.filter((s) => s.isPublished) || [])
@@ -102,11 +102,12 @@ const handleUpload = async () => {
 
   try {
     const filename = `recording_${Date.now()}.${recordedBlob.value.type.includes('mp4') ? 'mp4' : 'webm'}`
-    const { presignedUrl } = await $fetch('/api/recordings/upload', {
+    const { presignedUrl } = await $fetch('/api/admin/upload/presign', {
       method: 'POST',
       body: {
         filename,
         contentType: recordedBlob.value.type,
+        type: 'recording',
       },
     })
 

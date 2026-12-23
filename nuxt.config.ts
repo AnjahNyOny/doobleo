@@ -15,6 +15,18 @@ export default defineNuxtConfig({
     typeCheck: false, // désactivé en dev pour la vitesse, activé en CI
   },
 
+  // ─── En-têtes de sécurité ───────────────────────────────────────────────────
+  routeRules: {
+    '/**': {
+      headers: {
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Permissions-Policy': 'microphone=(self), camera=(), geolocation=()',
+      },
+    },
+  },
+
   // ─── CSS Global ─────────────────────────────────────────────────────────────
   css: ['~/assets/css/main.css'],
 

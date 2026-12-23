@@ -29,7 +29,7 @@ export default defineEventHandler(async (event) => {
   // Supprimer les médias S3 associés
   try {
     await deleteS3Object(extractKeyFromUrl(scene.videoUrl))
-    await deleteS3Object(extractKeyFromUrl(scene.audioMeUrl))
+    if (scene.audioMeUrl) await deleteS3Object(extractKeyFromUrl(scene.audioMeUrl))
     if (scene.thumbnailUrl) {
       await deleteS3Object(extractKeyFromUrl(scene.thumbnailUrl))
     }

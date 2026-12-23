@@ -5,8 +5,6 @@ let socketInstance: Socket | null = null
 
 interface JoinPayload {
   roomCode: string
-  userId: string
-  username: string
 }
 
 // Dernier salon rejoint, pour y revenir tout seul après une coupure réseau
@@ -18,12 +16,26 @@ export const useSocket = () => {
   const connect = () => {
     if (!socketInstance) {
       socketInstance = io(config.public.socketUrl, {
-        autoConnect: true,
-        reconnection: true,
+        // Billet redemandé à chaque connexion : il prouve l'identité du joueur et expire vite
+        auth: async (callback) => {
+          try {
+            callback(await $fetch('/api/auth/socket-ticket'))
+          } catch {
+            callback({})
+          }
+        },
       })
 
       socketInstance.on('connect', () => {
         if (currentRoom) socketInstance?.emit('join_room', currentRoom)
+      })
+
+      // Billet refusé (session expirée, réseau instable) : Socket.io ne réessaie pas tout seul
+      socketInstance.on('connect_error', (err) => {
+        if (err.message !== 'unauthorized' || !currentRoom) return
+        setTimeout(() => {
+          if (currentRoom && socketInstance && !socketInstance.active) socketInstance.connect()
+        }, 2000)
       })
     }
     return socketInstance
@@ -34,6 +46,7 @@ export const useSocket = () => {
     // Si la connexion n'est pas encore établie, l'événement `connect` s'en charge
     const socket = connect()
     if (socket.connected) socket.emit('join_room', payload)
+    else if (!socket.active) socket.connect()
   }
 
   /** Écoute un événement tant que la page est affichée. À appeler dans `setup`. */

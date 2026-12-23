@@ -8,29 +8,11 @@ const route = useRoute()
 const router = useRouter()
 const code = route.params.code as string
 
-const { loggedIn, user } = useUserSession()
 const { joinRoom, listen, emit, disconnect } = useSocket()
 
 // ─── ETAT DU JOUEUR ────────────────────────────────────────────────────────
-const userId = ref('')
-const username = ref('')
-
-onMounted(() => {
-  if (loggedIn.value && user.value) {
-    userId.value = user.value.id
-    username.value = user.value.username
-  } else {
-    const savedId = sessionStorage.getItem('guestId')
-    const savedName = sessionStorage.getItem('guestName')
-    if (!savedId || !savedName) {
-      alert('Veuillez définir un pseudo.')
-      router.push('/')
-      return
-    }
-    userId.value = savedId
-    username.value = savedName
-  }
-})
+const { player } = usePlayer()
+const userId = computed(() => player.value?.id ?? '')
 
 // ─── ETAT DU SALON ─────────────────────────────────────────────────────────
 const { data: roomInfo, error, refresh } = await useFetch(`/api/rooms/${code}`)
@@ -71,7 +53,7 @@ const selectScene = async (sceneId: string) => {
 }
 
 const voteForScene = (sceneId: string) => {
-  emit('player_vote_scene', { roomCode: code, userId: userId.value, sceneId })
+  emit('player_vote_scene', { roomCode: code, sceneId })
 }
 
 const getVotersForScene = (sceneId: string) => {
@@ -84,8 +66,12 @@ const getVotersForScene = (sceneId: string) => {
 
 // ─── SOCKET ────────────────────────────────────────────────────────────────
 onMounted(() => {
-  if (!userId.value) return // Wait for init
-  joinRoom({ roomCode: code, userId: userId.value, username: username.value })
+  if (!player.value) {
+    // Arrivé par un lien : on choisit d'abord un pseudo, le code est gardé
+    router.push({ path: '/', query: { salon: code } })
+    return
+  }
+  joinRoom({ roomCode: code })
 })
 
 listen('room_state_update', async (state: any) => {
@@ -108,8 +94,9 @@ listen('room_state_update', async (state: any) => {
 })
 
 let errorTimer: ReturnType<typeof setTimeout> | null = null
-listen('room_error', (data: { message: string }) => {
+listen('room_error', (data: { message: string; isFull?: boolean }) => {
   socketError.value = data.message
+  if (data.isFull) return // reste affiché : le joueur n'est pas entré
   if (errorTimer) clearTimeout(errorTimer)
   errorTimer = setTimeout(() => (socketError.value = ''), 4000)
 })
@@ -134,7 +121,7 @@ onUnmounted(() => {
 
 const selectCharacter = (charId: string) => {
   if (countdown.value !== null) return // Bloqué pendant le compte à rebours
-  emit('select_character', { roomCode: code, userId: userId.value, characterId: charId })
+  emit('select_character', { roomCode: code, characterId: charId })
 }
 
 const startGame = () => {
