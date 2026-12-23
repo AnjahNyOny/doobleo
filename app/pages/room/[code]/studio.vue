@@ -1,22 +1,9 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import WaveSurfer from 'wavesurfer.js'
-import {
-  Headphones,
-  Mic,
-  Check,
-  Play,
-  Pause,
-  Square,
-  Timer,
-  ArrowLeft,
-  Menu,
-  X,
-  Rocket,
-  Circle,
-} from 'lucide-vue-next'
+import { ArrowLeft, Menu, MicOff, Rocket } from 'lucide-vue-next'
 
-definePageMeta({ title: 'Studio — Doobleo' })
+definePageMeta({ title: 'Studio — Doobleo', hasThemeToggle: true })
 
 const route = useRoute()
 const router = useRouter()
@@ -25,6 +12,7 @@ const code = route.params.code as string
 const { joinRoom, listen, emit, disconnect } = useSocket()
 
 const { player } = usePlayer()
+const { showError } = useToast()
 const userId = computed(() => player.value?.id ?? '')
 
 // ─── INITIALISATION ────────────────────────────────────────────────────────
@@ -73,10 +61,10 @@ watch(
     if (videoEl && containerEl && roomInfo.value?.scene?.videoUrl && !wavesurfer) {
       wavesurfer = WaveSurfer.create({
         container: containerEl,
-        waveColor: '#4c1d95',
-        progressColor: '#8b5cf6',
+        waveColor: 'rgba(203, 153, 126, 0.55)',
+        progressColor: 'rgba(203, 153, 126, 0.55)',
         cursorColor: 'transparent', // On cache le curseur puisque c'est statique pour la durée
-        height: 80,
+        height: 48,
         normalize: true,
         barWidth: 2,
         barGap: 1,
@@ -150,6 +138,7 @@ const {
   recordedBlob,
   requestPermission,
   audioLevel,
+  hasPermission,
   cleanup: releaseMicrophone,
 } = useMicrophone()
 
@@ -179,10 +168,10 @@ watch(
     if (!wavesurferRecorded) {
       wavesurferRecorded = WaveSurfer.create({
         container: containerEl,
-        waveColor: 'rgba(74, 222, 128, 0.7)', // Vert translucide
-        progressColor: 'rgba(34, 197, 94, 0.9)',
+        waveColor: 'rgba(47, 158, 100, 0.75)', // Vert translucide
+        progressColor: 'rgba(47, 158, 100, 1)',
         cursorColor: 'transparent',
-        height: 80,
+        height: 48,
         normalize: true,
         barWidth: 2,
         barGap: 1,
@@ -296,6 +285,62 @@ listen('room_state_update', (roomState: any) => {
   }
 })
 
+// ─── NAVIGATION ────────────────────────────────────────────────────────────
+const seekTo = (ms: number) => {
+  if (videoRef.value) videoRef.value.currentTime = ms / 1000
+}
+
+// L'image et la bande suivent la réplique choisie
+watch([activeLine, isStudioReady], ([line]) => {
+  if (line && !isPlaying.value && !isRecording.value) seekTo(line.startMs)
+})
+
+const isMyTurn = computed(
+  () => !!activeLine.value && myCharIds.value.includes(activeLine.value.characterId)
+)
+
+const moveLine = (step: 1 | -1) => {
+  for (let i = activeLineIndex.value + step; i >= 0 && i < lines.value.length; i += step) {
+    if (myCharIds.value.length === 0 || myCharIds.value.includes(lines.value[i]!.characterId)) {
+      selectLine(i)
+      return
+    }
+  }
+}
+
+const onKeydown = (e: KeyboardEvent) => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+  if (!isStudioReady.value || isUploading.value || isFinishOpen.value) return
+  const target = e.target as HTMLElement
+  if (target.closest('input, textarea, select')) return
+  // Un bouton atteint au clavier garde Espace et Entrée pour lui
+  if (target.closest('button, a') && (e.code === 'Space' || e.key === 'Enter')) return
+
+  const isBusy = isRecording.value || countdown.value !== null
+  const key = e.key.toLowerCase()
+
+  if (e.code === 'Space') {
+    e.preventDefault()
+    if (!isBusy && !isReviewing.value) playReference()
+  } else if (key === 'arrowleft') moveLine(-1)
+  else if (key === 'arrowright') moveLine(1)
+  else if (!isMyTurn.value) return
+  else if (key === 'r') {
+    if (isBusy) stopTake()
+    else if (!isReviewing.value) recordTake()
+  } else if (key === 'e' && !isBusy) {
+    if (isReviewing.value) stopPreview()
+    else playMyTake()
+  } else if (key === 'enter' && !isBusy && !isReviewing.value) {
+    // Sinon la même frappe activerait le bouton du dialogue qui s'ouvre
+    e.preventDefault()
+    validateTake()
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', onKeydown))
+onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+
 // Détecte quand un nouvel enregistrement micro est disponible
 watch(recordedBlob, (blob) => {
   if (blob) {
@@ -313,8 +358,12 @@ const playReference = () => {
 }
 
 // 2. Enregistrer
+const COUNTDOWN_SECONDS = 3
 const countdown = ref<number | null>(null)
 let countdownTimer: ReturnType<typeof setInterval> | null = null
+
+// Pendant le compte à rebours, la bande défile déjà : le texte arrive sous la barre au départ
+const cue = ref<{ startMs: number; at: number } | null>(null)
 
 const recordTake = async () => {
   if (!activeLine.value || countdown.value !== null) return
@@ -327,38 +376,37 @@ const recordTake = async () => {
   if (takesSession.value) deleteTake(takesSession.value, activeLine.value.id)
 
   await requestPermission()
+  if (!hasPermission.value) return
 
-  // Lancer le compte à rebours
-  countdown.value = 3
+  // Se caler sur la première image, puis lancer le compte à rebours
+  const line = activeLine.value
+  seekTo(line.startMs)
+  cue.value = { startMs: line.startMs, at: performance.now() + COUNTDOWN_SECONDS * 1000 }
+  countdown.value = COUNTDOWN_SECONDS
   countdownTimer = setInterval(() => {
-    if (countdown.value && countdown.value > 1) {
-      countdown.value--
-    } else {
-      if (countdownTimer) clearInterval(countdownTimer)
-      countdown.value = null
-
-      // Démarrer réellement l'enregistrement
-      startRecording()
-      playSegment(
-        activeLine.value.startMs,
-        activeLine.value.endMs,
-        true, // mode enregistrement (fond M&E seul ou mute)
-        () => {
-          // Fin automatique à la fin du timecode
-          stopRecording()
-        }
-      )
+    const remaining = (cue.value?.at ?? 0) - performance.now()
+    if (remaining > 0) {
+      countdown.value = Math.ceil(remaining / 1000)
+      return
     }
-  }, 1000)
+    clearCountdown()
+
+    // Démarrer réellement l'enregistrement (fond M&E seul ou muet), jusqu'à la fin du timecode
+    startRecording()
+    playSegment(line.startMs, line.endMs, true, stopRecording)
+  }, 30)
+}
+
+const clearCountdown = () => {
+  if (countdownTimer) clearInterval(countdownTimer)
+  countdownTimer = null
+  countdown.value = null
+  cue.value = null
 }
 
 // 2b. Arrêter manuellement l'enregistrement (ou annuler le compte à rebours)
 const stopTake = () => {
-  if (countdownTimer) {
-    clearInterval(countdownTimer)
-    countdownTimer = null
-    countdown.value = null
-  }
+  clearCountdown()
   stopRecording()
   pause()
 }
@@ -427,15 +475,17 @@ const validateTake = () => {
   if (nextMine !== -1) {
     activeLineIndex.value = nextMine
   } else {
-    // Si toutes les lignes sont validées
-    const allDone = myLines.value.every((l) => recordedTakes.value[l.id])
-    if (allDone) {
-      handleEnd()
-    }
+    // Dernière réplique : on revient à celles qui manquent, sinon on propose d'envoyer
+    const missing = lines.value.findIndex(
+      (l) => myCharIds.value.includes(l.characterId) && !recordedTakes.value[l.id]
+    )
+    if (missing !== -1) activeLineIndex.value = missing
+    else isFinishOpen.value = true
   }
 }
 
 const selectLine = (index: number) => {
+  showMobileSidebar.value = false
   if (isRecording.value || countdown.value !== null) return
   stopPreview()
   pause()
@@ -462,7 +512,30 @@ const completedLinesCount = computed(() => {
 // ─── FIN & UPLOAD ──────────────────────────────────────────────────────────
 const isUploading = ref(false)
 
+const isFinishOpen = ref(false)
+const finishDialog = ref<HTMLDialogElement | null>(null)
+// Après le rendu : l'autofocus dépend du nombre de répliques manquantes
+watch(
+  isFinishOpen,
+  (open) => {
+    if (open) finishDialog.value?.showModal()
+    else finishDialog.value?.close()
+  },
+  { flush: 'post' }
+)
+const missingCount = computed(() => myLines.value.length - completedLinesCount.value)
+
+const askToFinish = () => {
+  // La prise en cours compte, même si elle n'a pas été validée
+  if (pendingBlob.value && activeLine.value) {
+    saveCurrentTake(activeLine.value.id, pendingBlob.value)
+    pendingBlob.value = null
+  }
+  isFinishOpen.value = true
+}
+
 const handleEnd = async () => {
+  isFinishOpen.value = false
   stopPreview()
   pause()
   stopRecording()
@@ -514,7 +587,7 @@ const handleEnd = async () => {
     router.push(`/room/${code}/playback`)
   } catch (e) {
     console.error(e)
-    alert("Erreur lors de l'upload des audios.")
+    showError("L'envoi a échoué. Vos prises sont gardées, réessayez.")
   } finally {
     isUploading.value = false
   }
@@ -540,266 +613,412 @@ const leaveStudio = () => {
 </script>
 
 <template>
-  <div class="studio-page new-layout">
-    <div v-if="!isStudioReady" class="loading-overlay">
+  <div class="studio-page">
+    <div v-if="!isStudioReady" class="overlay loading-overlay">
       <div class="spinner" />
       <p>Préparation du studio...</p>
     </div>
 
-    <!-- Sidebar à gauche -->
-    <aside class="sidebar-left" :class="{ 'is-open': showMobileSidebar }">
-      <div class="sidebar-header">
-        <div class="sidebar-title-row">
-          <h2 class="scene-title">{{ roomInfo?.scene?.title }}</h2>
-          <button class="mobile-close-btn" @click="showMobileSidebar = false">
-            <X :size="20" />
-          </button>
-        </div>
-        <span v-if="myCharIds.length > 0" class="progression-pill">
-          {{ completedLinesCount }} / {{ myLines.length }} validées
-        </span>
-      </div>
+    <div v-if="showMobileSidebar" class="backdrop" @click="showMobileSidebar = false" />
+    <StudioLineList
+      :title="roomInfo?.scene?.title ?? ''"
+      :lines="lines"
+      :characters="roomInfo?.scene?.characters ?? []"
+      :my-char-ids="myCharIds"
+      :active-index="activeLineIndex"
+      :done-ids="Object.keys(recordedTakes)"
+      :is-open="showMobileSidebar"
+      @select="selectLine"
+      @close="showMobileSidebar = false"
+    />
 
-      <div class="lines-list">
-        <div
-          v-for="(line, index) in lines"
-          :key="line.id"
-          class="line-row"
-          :class="{
-            'is-active': activeLineIndex === index,
-            'not-my-turn': myCharIds.length > 0 && !myCharIds.includes(line.characterId),
-            'is-done': !!recordedTakes[line.id],
-          }"
-          @click="selectLine(index)"
-        >
-          <div class="line-char" :style="{ color: getChar(line.characterId)?.color || '#6366f1' }">
-            {{ getChar(line.characterId)?.name }}
-            <span v-if="!!recordedTakes[line.id]" class="status-icon">✓</span>
-          </div>
-          <div class="line-text">{{ line.text }}</div>
-        </div>
-      </div>
-    </aside>
-
-    <!-- Zone principale centrale -->
-    <main class="main-workspace">
-      <!-- Indicateur d'enregistrement global -->
-      <div class="workspace-header">
-        <button class="mobile-menu-btn" @click="showMobileSidebar = true">
-          <Menu :size="16" class="icon" /> Répliques
+    <main class="workspace">
+      <header class="workspace-header">
+        <button class="btn-sm-ghost" @click="leaveStudio"><ArrowLeft :size="16" /> Quitter</button>
+        <button class="btn-sm-ghost menu-btn" @click="showMobileSidebar = true">
+          <Menu :size="16" /> <span class="menu-label">Répliques</span> {{ completedLinesCount }}/{{
+            myLines.length
+          }}
         </button>
-        <button class="btn-sm-ghost btn-leave" title="Retour au lobby" @click="leaveStudio">
-          <ArrowLeft :size="16" class="icon" /> Quitter le studio
-        </button>
-        <div v-if="isRecording" class="recording-indicator">
-          <div class="red-dot" />
-          ENREGISTREMENT EN COURS
-        </div>
         <div class="spacer" />
         <button
-          v-if="completedLinesCount > 0"
+          v-if="myLines.length > 0"
           class="btn-finish"
-          :disabled="isRecording || isUploading"
-          @click="handleEnd"
+          :class="{ 'is-complete': missingCount === 0 }"
+          :disabled="
+            isRecording ||
+            isUploading ||
+            countdown !== null ||
+            (!completedLinesCount && !pendingBlob)
+          "
+          @click="askToFinish"
         >
-          <Rocket :size="16" /> Terminer et Passer au Mix
+          <Rocket :size="16" /> Terminer
         </button>
-      </div>
+        <ColorModeToggle />
+      </header>
 
-      <!-- Vidéo au centre (réduite) -->
-      <div class="video-container">
+      <div class="stage">
         <video
           ref="videoRef"
           :src="roomInfo?.scene?.videoUrl"
           class="scene-video"
+          preload="auto"
           muted
           playsinline
         />
-      </div>
-
-      <!-- Panneau de la réplique active et des boutons -->
-      <div class="active-line-panel">
-        <div v-if="activeLine" class="active-line-content">
-          <div class="card-header">
-            <span class="char-badge">
-              {{ getChar(activeLine.characterId)?.name || 'Personnage' }}
-            </span>
-            <span v-if="recordedTakes[activeLine.id]" class="validated-tag"
-              ><Check :size="12" /> Déjà validé</span
-            >
-            <span v-else-if="pendingBlob" class="recorded-tag"
-              ><Circle :size="12" /> Prise prête</span
-            >
-          </div>
-
-          <h1 class="main-text">{{ activeLine.text }}</h1>
-
-          <!-- Compte à rebours visuel -->
-          <transition name="fade">
-            <div v-if="countdown !== null" class="visual-countdown">
-              {{ countdown }}
-            </div>
-          </transition>
-
-          <!-- Contrôles d'action -->
-          <div v-if="myCharIds.includes(activeLine.characterId)" class="controls">
-            <button
-              class="btn-control btn-listen"
-              title="Écouter Référence"
-              :disabled="isRecording || isReviewing || countdown !== null"
-              @click="playReference"
-            >
-              <span class="icon"><Play :size="16" /></span>
-            </button>
-
-            <button
-              v-if="!isRecording && countdown === null"
-              class="btn-control btn-record"
-              :title="currentLineTake ? 'Réenregistrer' : 'Enregistrer'"
-              :disabled="isReviewing"
-              @click="recordTake"
-            >
-              <span class="icon"><Mic :size="16" /></span>
-            </button>
-            <button
-              v-else-if="countdown !== null"
-              class="btn-control btn-record countdown-btn"
-              :title="'Préparez-vous : ' + countdown"
-              @click="stopTake"
-            >
-              <span class="icon"><Timer :size="16" /></span>
-            </button>
-            <button v-else class="btn-control btn-stop-rec" title="Arrêter" @click="stopTake">
-              <span class="icon"><Square :size="16" fill="currentColor" /></span>
-            </button>
-
-            <button
-              v-if="!isReviewing"
-              class="btn-control btn-review"
-              title="Écouter ma prise"
-              :disabled="!currentLineTake || isRecording || countdown !== null"
-              @click="playMyTake"
-            >
-              <span class="icon"><Headphones :size="16" /></span>
-            </button>
-            <button
-              v-else
-              class="btn-control btn-review is-active-review"
-              title="Pause"
-              @click="stopPreview"
-            >
-              <span class="icon"><Pause :size="16" /></span>
-            </button>
-
-            <button
-              class="btn-control btn-validate"
-              title="Valider"
-              :disabled="!currentLineTake || isRecording || isReviewing || countdown !== null"
-              @click="validateTake"
-            >
-              <span class="icon"><Check :size="16" /></span>
-            </button>
-          </div>
-
-          <div v-else class="waiting-turn">
-            <p>
-              Cette réplique appartient à
-              <strong>{{ getChar(activeLine.characterId)?.name }}</strong
-              >.
-            </p>
-            <div class="turn-actions">
-              <button class="btn-control btn-listen" :disabled="isPlaying" @click="playReference">
-                ▶️ Écouter l'extrait
-              </button>
-              <button
-                v-if="activeLineIndex < lines.length - 1"
-                class="btn-control btn-next"
-                @click="activeLineIndex++"
-              >
-                Réplique suivante ➔
-              </button>
-            </div>
-          </div>
+        <div v-if="isRecording" class="rec-badge"><span class="rec-dot" /> Enregistrement</div>
+        <div v-if="countdown !== null" :key="countdown" class="visual-countdown" role="status">
+          {{ countdown }}
         </div>
       </div>
 
-      <!-- Graphiques et VU-meter en bas -->
-      <div class="bottom-panel">
-        <div v-if="isRecording" class="vu-meter">
-          <div class="vu-label">Niveau micro</div>
-          <div class="vu-bar">
-            <div
-              class="vu-fill"
-              :style="{
-                width: `${audioLevel}%`,
-                background: audioLevel > 80 ? '#ef4444' : audioLevel > 40 ? '#22c55e' : '#3b82f6',
-              }"
-            />
-          </div>
+      <StudioRythmoBand
+        :lines="lines"
+        :characters="roomInfo?.scene?.characters ?? []"
+        :my-char-ids="myCharIds"
+        :active-line-id="activeLine?.id"
+        :video="videoRef"
+        :cue="cue"
+        :is-recording="isRecording"
+      />
+
+      <div class="desk">
+        <div v-if="activeLine" class="current-line">
+          <span
+            class="char-badge"
+            :style="{ '--char-color': getChar(activeLine.characterId)?.color }"
+          >
+            {{ getChar(activeLine.characterId)?.name || 'Personnage' }}
+          </span>
+          <p class="main-text">{{ activeLine.text }}</p>
         </div>
 
-        <div v-show="activeLine" class="studio-waveform-wrapper">
-          <div class="waveform-label">
-            <span class="label-ref">Voix originale</span>
-            <span v-if="currentLineTake" class="label-take"> / Votre prise</span>
-          </div>
-          <div class="waveforms-stack">
-            <div ref="waveformContainerRef" class="waveform-container" />
-            <div ref="waveformRecordedRef" class="waveform-container waveform-recorded" />
+        <div class="waveforms" :class="{ 'has-take': currentLineTake }">
+          <div ref="waveformContainerRef" class="waveform" />
+          <div ref="waveformRecordedRef" class="waveform waveform-take" />
+          <div
+            v-show="playheadProgress >= 0"
+            class="playhead"
+            :style="{ left: playheadProgress + '%' }"
+          />
+          <p class="waveform-legend">
+            <span class="legend-ref">Voix originale</span>
+            <span v-if="currentLineTake" class="legend-take">Votre prise</span>
+          </p>
+        </div>
 
-            <div
-              v-show="playheadProgress >= 0"
-              class="playhead-cursor"
-              :style="{ left: playheadProgress + '%' }"
-            />
+        <div v-if="isStudioReady && isMyTurn && !hasPermission" class="mic-blocked" role="alert">
+          <MicOff :size="20" />
+          <p>Le micro est bloqué. Autorisez-le dans votre navigateur pour enregistrer.</p>
+          <button class="btn-secondary" @click="requestPermission">Réessayer</button>
+        </div>
+        <StudioTakeControls
+          v-else-if="isMyTurn"
+          :has-take="!!currentLineTake"
+          :is-recording="isRecording"
+          :is-reviewing="isReviewing"
+          :is-counting="countdown !== null"
+          :audio-level="audioLevel"
+          @listen="playReference"
+          @record="recordTake"
+          @stop="stopTake"
+          @review="playMyTake"
+          @stop-review="stopPreview"
+          @validate="validateTake"
+        />
+        <div v-else-if="activeLine" class="not-my-turn">
+          <p>
+            {{
+              myCharIds.length > 0
+                ? `Cette réplique est à ${getChar(activeLine.characterId)?.name}.`
+                : 'Vous regardez cette partie sans personnage.'
+            }}
+          </p>
+          <div class="turn-actions">
+            <button class="btn-secondary btn-listen" :disabled="isPlaying" @click="playReference">
+              Écouter l'extrait
+            </button>
+            <button
+              v-if="myCharIds.length > 0"
+              class="btn-primary"
+              @click="selectLine(lines.findIndex((l) => l.id === myLines[0]?.id))"
+            >
+              Revenir à mes répliques
+            </button>
           </div>
         </div>
       </div>
     </main>
 
-    <!-- Overlay d'upload final -->
-    <div v-if="isUploading" class="uploading-overlay">
+    <dialog ref="finishDialog" class="finish-dialog" @close="isFinishOpen = false">
+      <template v-if="missingCount > 0">
+        <h2>Il manque {{ missingCount }} réplique{{ missingCount > 1 ? 's' : '' }}</h2>
+        <p>Dans la vidéo finale, on n'entendra personne à ces moments-là.</p>
+      </template>
+      <template v-else>
+        <h2>Tout est en boîte !</h2>
+        <p>Vous pouvez encore refaire une prise. Une fois envoyées, elles ne changent plus.</p>
+      </template>
+      <div class="dialog-actions">
+        <button class="btn-secondary" @click="isFinishOpen = false">
+          {{ missingCount > 0 ? 'Continuer' : 'Revoir mes prises' }}
+        </button>
+        <button class="btn-primary btn-send" :autofocus="missingCount === 0" @click="handleEnd">
+          Envoyer au mix
+        </button>
+      </div>
+    </dialog>
+
+    <div v-if="isUploading" class="overlay">
       <div class="spinner" />
-      <p>Envoi de vos enregistrements vers le studio...</p>
+      <p>Envoi de vos prises...</p>
     </div>
   </div>
 </template>
 
 <style scoped>
 .studio-page {
-  width: 100vw;
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
-  background: #09090b;
-  font-family:
-    'Inter',
-    system-ui,
-    -apple-system,
-    sans-serif;
-  color: white;
+  background: var(--bg-main);
+}
+.workspace {
+  display: grid;
+  /* Hauteurs fixes autour de la vidéo : rien ne bouge pendant l'enregistrement */
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  min-height: 0;
+}
+.workspace-header {
   display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+}
+.menu-btn {
+  display: none;
+}
+.spacer {
+  flex: 1;
+}
+.btn-finish {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 40px;
+  padding: 0 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-main);
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-finish.is-complete {
+  background: var(--theme-accent);
+  border-color: var(--theme-accent);
+  color: var(--on-accent);
+}
+.btn-finish:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
-/* ─── OVERLAYS ─── */
-.loading-overlay,
-.uploading-overlay {
+/* ─── IMAGE ─── */
+.stage {
+  position: relative;
+  min-height: 0;
+  background: #000;
+}
+.scene-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.rec-badge {
+  position: absolute;
+  top: 1rem;
+  left: 1rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.8rem;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.7);
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--rec);
+  animation: blink 1.2s infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0.3;
+  }
+}
+.visual-countdown {
   position: absolute;
   inset: 0;
-  z-index: 100;
-  background: rgba(9, 9, 11, 0.92);
+  display: grid;
+  place-items: center;
+  font-family: 'Cinzel', serif;
+  font-size: clamp(5rem, 18vh, 10rem);
+  font-weight: 800;
+  color: #fff;
+  text-shadow: 0 2px 24px rgba(0, 0, 0, 0.9);
+  animation: count 1s ease-out;
+}
+@keyframes count {
+  from {
+    transform: scale(1.25);
+    opacity: 0.4;
+  }
+  30% {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+/* ─── PUPITRE ─── */
+.desk {
+  display: grid;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 0.9rem 1rem max(1rem, env(safe-area-inset-bottom));
+}
+.current-line {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  height: 3.2rem;
+}
+.char-badge {
+  flex-shrink: 0;
+  max-width: 35%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0.2rem 0.7rem;
+  border-radius: 999px;
+  border: 2px solid var(--char-color, var(--border-color));
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+.main-text {
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.waveforms {
+  position: relative;
+  height: 48px;
+  margin-bottom: 1.2rem;
+}
+.waveform {
+  position: absolute;
+  inset: 0;
+}
+.has-take .waveform:not(.waveform-take) {
+  opacity: 0.45;
+}
+.playhead {
+  position: absolute;
+  inset-block: 0;
+  width: 2px;
+  background: var(--rec);
+}
+.waveform-legend {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  display: flex;
+  gap: 1rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.waveform-legend span::before {
+  content: '';
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 0.35rem;
+  border-radius: 2px;
+  background: var(--theme-accent);
+}
+.legend-take::before {
+  background: var(--success) !important;
+}
+.not-my-turn,
+.mic-blocked {
+  min-height: 118px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  color: white;
+  gap: 0.6rem;
+  text-align: center;
+  color: var(--text-muted);
+}
+.mic-blocked {
+  color: var(--danger);
+}
+.turn-actions,
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem;
+}
+
+/* ─── DIALOGUE ET CHARGEMENT ─── */
+.finish-dialog {
+  margin: auto;
+  width: min(92vw, 440px);
+  padding: 1.75rem;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  color: var(--text-main);
+  text-align: center;
+}
+.finish-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.6);
+}
+.finish-dialog p {
+  margin: 0.6rem 0 1.4rem;
+  color: var(--text-muted);
+}
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   gap: 1.25rem;
-  backdrop-filter: blur(8px);
+  background: var(--bg-main);
 }
 .spinner {
-  width: 48px;
-  height: 48px;
-  border: 4px solid rgba(255, 255, 255, 0.1);
-  border-left-color: #a855f7;
+  width: 44px;
+  height: 44px;
+  border: 4px solid var(--border-color);
+  border-left-color: var(--theme-accent);
   border-radius: 50%;
   animation: spin 1s linear infinite;
 }
@@ -808,493 +1027,43 @@ const leaveStudio = () => {
     transform: rotate(360deg);
   }
 }
-
-/* ─── SIDEBAR (LEFT) ─── */
-.sidebar-left {
-  width: 320px;
-  background: #121217;
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
-  display: flex;
-  flex-direction: column;
-  z-index: 50;
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  transform: translateX(-100%);
-  transition: transform 0.3s ease;
-}
-.sidebar-left.is-open {
-  transform: translateX(0);
-}
-@media (min-width: 900px) {
-  .sidebar-left {
-    position: static;
-    transform: none;
-  }
-}
-
-.sidebar-title-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 0.5rem;
-}
-
-.mobile-close-btn {
-  background: transparent;
-  border: none;
-  color: var(--text-muted);
-  font-size: 1.2rem;
-  cursor: pointer;
-}
-@media (min-width: 900px) {
-  .mobile-close-btn {
-    display: none;
-  }
-}
-
-.sidebar-header {
-  padding: 1.5rem;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-}
-.scene-title {
-  font-size: 1.2rem;
-  font-weight: 700;
-  color: white;
-  margin: 0;
-}
-.progression-pill {
-  display: inline-block;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-color);
-  color: var(--text-muted);
-  padding: 0.25rem 0.6rem;
-  border-radius: 20px;
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-.lines-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 1rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-color) transparent;
-}
-.line-row {
-  background: var(--bg-card);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
-  padding: 0.85rem;
-  cursor: pointer;
-  transition: all 0.2s;
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-}
-.line-row:hover {
-  background: var(--bg-hover);
-}
-.line-row.is-active {
-  border-color: var(--text-main);
-  background: var(--bg-input);
-}
-.line-row.is-mine {
-  border-style: dashed;
-}
-.line-row.not-my-turn {
-  opacity: 0.45;
-  filter: grayscale(100%);
-}
-.line-row.is-done {
-  opacity: 0.7;
-}
-.line-row-char {
-  font-size: 0.75rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  display: flex;
-  justify-content: space-between;
-  color: var(--text-muted);
-}
-.status-icon {
-  color: var(--text-main);
-  font-weight: 800;
-}
-.line-text {
-  font-size: 0.85rem;
-  color: var(--text-main);
-  line-height: 1.4;
-  /* limit to 3 lines */
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-/* ─── MAIN WORKSPACE ─── */
-.main-workspace {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-main);
-  position: relative;
-  overflow: hidden;
-}
-.workspace-header {
-  padding: 1rem;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: 20;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-@media (min-width: 600px) {
-  .workspace-header {
-    padding: 1rem 2rem;
-  }
-}
-
-.mobile-menu-btn {
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  color: white;
-  padding: 0.5rem 1rem;
-  border-radius: 4px;
-  font-size: 0.9rem;
-  cursor: pointer;
-}
-@media (min-width: 900px) {
-  .mobile-menu-btn {
-    display: none;
-  }
-}
-.spacer {
-  flex: 1;
-}
-
-.recording-indicator {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  background: rgba(239, 68, 68, 0.2);
-  border: 1px solid rgba(239, 68, 68, 0.5);
-  color: #fca5a5;
-  padding: 0.5rem 1rem;
-  border-radius: 20px;
-  font-weight: 700;
-  font-size: 0.85rem;
-  animation: pulse 1.5s infinite;
-}
-.red-dot {
-  width: 10px;
-  height: 10px;
-  background: #ef4444;
-  border-radius: 50%;
-}
-@keyframes pulse {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.6;
-  }
-}
-.btn-finish {
-  background: var(--text-main);
-  color: var(--text-inverse);
-  border: none;
-  padding: 0.6rem 1.25rem;
-  border-radius: 4px;
-  font-weight: 700;
-  font-size: 0.95rem;
-  cursor: pointer;
-  transition: all 0.2s;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-.btn-finish:hover:not(:disabled) {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
-}
-.btn-finish:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-/* ─── VIDEO CONTAINER ─── */
-.video-container {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 4rem 1rem 0 1rem; /* more top padding to avoid header on mobile */
-  min-height: 0; /* allows shrinking */
-}
-@media (min-width: 600px) {
-  .video-container {
-    padding: 4rem 2rem 0 2rem;
-  }
-}
-.scene-video {
-  width: 100%;
-  max-width: 900px;
-  max-height: 100%;
-  border-radius: 16px;
-  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
-  background: #000;
-  object-fit: contain;
-}
-
-/* ─── ACTIVE LINE & CONTROLS ─── */
-.active-line-panel {
-  padding: 1rem;
-  display: flex;
-  justify-content: center;
-}
-@media (min-width: 600px) {
-  .active-line-panel {
-    padding: 1.5rem 2rem;
-  }
-}
-.active-line-content {
-  width: 100%;
-  max-width: 900px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 20px;
-  padding: 1rem;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-}
-@media (min-width: 600px) {
-  .active-line-content {
-    padding: 2rem;
-  }
-}
-
-.card-header {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 1rem;
-}
-.char-badge {
-  padding: 0.25rem 0.75rem;
-  border-radius: 4px;
-  font-weight: 800;
-  font-size: 0.8rem;
-  text-transform: uppercase;
-  background: var(--bg-hover);
-  color: var(--text-main);
-  border: 1px solid var(--border-color);
-}
-.validated-tag,
-.recorded-tag {
-  font-size: 0.75rem;
-  font-weight: 700;
-  padding: 0.25rem 0.75rem;
-  border-radius: 4px;
-  background: transparent;
-  border: 1px solid var(--border-color);
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-}
-.main-text {
-  font-family: 'DM Sans', sans-serif;
-  font-size: 1.2rem;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--text-main);
-  margin: 0 0 1rem 0;
-  text-transform: none;
-}
-.visual-countdown {
-  font-family: 'Cinzel', serif;
-  font-size: 3rem;
-  font-weight: 800;
-  color: var(--theme-accent);
-  margin: 0.5rem 0 1.5rem 0;
-  animation: pulse-scale 1s infinite;
-}
-@keyframes pulse-scale {
-  0% {
-    transform: scale(1);
-    opacity: 1;
-  }
-  50% {
-    transform: scale(1.1);
-    opacity: 0.7;
-  }
-  100% {
-    transform: scale(1);
-    opacity: 1;
-  }
-}
-@media (min-width: 600px) {
-  .main-text {
-    font-size: 1.75rem;
-    margin: 0 0 1.5rem 0;
-  }
-}
-
-.controls,
-.turn-actions {
-  display: flex;
-  gap: 0.75rem;
-  justify-content: center;
-  flex-wrap: wrap;
-}
-.btn-control {
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  padding: 0;
-  border: 1px solid var(--border-color);
-  cursor: pointer;
-  transition: all 0.2s;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-main);
-  background: var(--bg-card);
-}
-.btn-control:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--text-main);
-  transform: translateY(-2px);
-}
-.btn-control:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-  transform: none !important;
-  border-color: transparent;
-}
-.countdown-btn {
-  border-color: var(--text-main);
-  animation: pulse-border 1s infinite;
-}
-@keyframes pulse-border {
-  0% {
-    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.2);
-  }
-  70% {
-    box-shadow: 0 0 0 6px rgba(255, 255, 255, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(255, 255, 255, 0);
-  }
-}
-.is-active-review {
-  border-color: var(--text-main);
-}
-.waiting-turn {
-  color: #94a3b8;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
-}
-
-/* ─── BOTTOM PANEL (WAVEFORM & VU) ─── */
-.bottom-panel {
-  padding: 0 2rem 2rem 2rem;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
-}
-.vu-meter {
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
   background: rgba(0, 0, 0, 0.5);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  padding: 0.5rem 1rem;
-  border-radius: 16px;
-  width: 250px;
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-.vu-label {
-  font-size: 0.65rem;
-  text-transform: uppercase;
-  font-weight: 700;
-  color: var(--text-muted);
-  text-align: center;
-}
-.vu-bar {
-  height: 6px;
-  background: var(--border-color);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.vu-fill {
-  height: 100%;
-  transition: width 0.08s ease-out;
 }
 
-.studio-waveform-wrapper {
-  width: 100%;
-  max-width: 1200px;
-  background: var(--bg-hover);
-  border: 1px solid var(--border-color);
-  border-radius: 16px;
-  overflow: hidden;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+@media (max-width: 899px) {
+  .menu-btn {
+    white-space: nowrap;
+  }
+  .studio-page {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .menu-btn {
+    display: inline-flex;
+  }
+  .workspace-header {
+    padding: 0.4rem 0.5rem;
+    gap: 0.25rem;
+  }
+  .desk {
+    gap: 0.5rem;
+    padding-top: 0.6rem;
+  }
+  .main-text {
+    font-size: 1rem;
+  }
 }
-.waveform-label {
-  font-size: 0.75rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  padding: 0.5rem 1rem 0;
-}
-.label-ref {
-  color: var(--text-main);
-}
-.label-take {
-  color: var(--theme-accent);
-}
-.waveforms-stack {
-  position: relative;
-  width: 100%;
-}
-.waveform-container {
-  width: 100%;
-  padding-bottom: 0.25rem;
-}
-.waveform-recorded {
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-  z-index: 2;
-  pointer-events: none;
-}
-.playhead-cursor {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background-color: #ef4444;
-  box-shadow:
-    0 0 10px rgba(239, 68, 68, 0.8),
-    0 0 4px rgba(239, 68, 68, 1);
-  z-index: 10;
-  pointer-events: none;
+
+@media (max-width: 480px) {
+  .menu-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 </style>

@@ -3,7 +3,9 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ArrowLeft, Clapperboard } from 'lucide-vue-next'
 
-definePageMeta({ title: 'Bibliothèque — Doobleo' })
+definePageMeta({ title: 'Bibliothèque — Doobleo', hasThemeToggle: true })
+
+const { show, showError } = useToast()
 
 const router = useRouter()
 const { data: scenes, pending, error } = useFetch('/api/scenes')
@@ -13,7 +15,7 @@ const loadingSceneId = ref<string | null>(null)
 
 const hostRoomWithScene = async (sceneId: string) => {
   if (!player.value) {
-    alert("Veuillez d'abord entrer un pseudo ou vous connecter depuis l'accueil.")
+    show("Choisissez d'abord un pseudo, puis revenez à la bibliothèque.")
     router.push('/')
     return
   }
@@ -27,7 +29,7 @@ const hostRoomWithScene = async (sceneId: string) => {
     router.push(`/room/${res.room?.code || res.code}`)
   } catch (err: any) {
     console.error(err)
-    alert(err.data?.message || 'Erreur lors de la création du salon.')
+    showError(err.data?.message || 'Erreur lors de la création du salon.')
   } finally {
     loadingSceneId.value = null
   }
@@ -37,13 +39,10 @@ const hostRoomWithScene = async (sceneId: string) => {
 <template>
   <div class="library-page">
     <div class="header">
-      <NuxtLink
-        to="/"
-        class="btn-sm-ghost mb-4"
-        style="display: inline-flex; align-items: center; gap: 0.5rem"
-      >
-        <ArrowLeft :size="16" /> Retour à l'accueil
-      </NuxtLink>
+      <div class="top-row">
+        <NuxtLink to="/" class="btn-sm-ghost"><ArrowLeft :size="16" /> Accueil</NuxtLink>
+        <ColorModeToggle />
+      </div>
       <h1 class="title text-gradient">Bibliothèque de Scènes</h1>
       <p class="subtitle">Parcourez le catalogue et créez une partie directement.</p>
     </div>
@@ -57,14 +56,24 @@ const hostRoomWithScene = async (sceneId: string) => {
       <p>Erreur lors du chargement de la bibliothèque.</p>
     </div>
 
+    <p v-else-if="!scenes?.length" class="error-state">
+      Aucune scène pour le moment. Revenez bientôt !
+    </p>
+
     <div v-else class="scenes-grid">
       <div v-for="scene in scenes" :key="scene.id" class="scene-card glass-card">
         <div class="thumbnail-wrapper">
-          <img v-if="scene.thumbnailUrl" :src="scene.thumbnailUrl" class="thumbnail" />
+          <img
+            v-if="scene.thumbnailUrl"
+            :src="scene.thumbnailUrl"
+            class="thumbnail"
+            alt=""
+            loading="lazy"
+          />
           <div v-else class="thumbnail-placeholder">
             <Clapperboard :size="48" class="placeholder-icon" />
           </div>
-          <div class="duration-badge">{{ Math.round(scene.durationMs / 1000) }}s</div>
+          <div class="duration-badge">{{ formatDuration(scene.durationMs) }}</div>
         </div>
         <div class="scene-info">
           <h2 class="scene-title">{{ scene.title }}</h2>
@@ -97,6 +106,12 @@ const hostRoomWithScene = async (sceneId: string) => {
 
 .header {
   margin-bottom: 3rem;
+}
+.top-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 1.5rem;
 }
 .title {
   font-size: 2.5rem;

@@ -168,7 +168,7 @@ const downloadVideo = () => {
 .loader-ring {
   width: 80px;
   height: 80px;
-  border: 6px solid rgba(124, 58, 237, 0.2);
+  border: 6px solid var(--border-color);
   border-left-color: var(--primary);
   border-radius: 50%;
   animation:
@@ -182,10 +182,10 @@ const downloadVideo = () => {
 }
 @keyframes glow {
   from {
-    box-shadow: 0 0 10px var(--primary-glow);
+    box-shadow: 0 0 10px transparent;
   }
   to {
-    box-shadow: 0 0 30px var(--primary);
+    box-shadow: 0 0 24px color-mix(in srgb, var(--primary) 40%, transparent);
   }
 }
 
@@ -206,7 +206,7 @@ const downloadVideo = () => {
   text-align: center;
   font-size: 1.8rem;
   margin-bottom: 1.5rem;
-  color: white;
+  color: var(--text-main);
 }
 @media (min-width: 768px) {
   .title {
@@ -249,7 +249,7 @@ const downloadVideo = () => {
   border: 1px solid rgba(245, 158, 11, 0.3);
   padding: 1rem;
   border-radius: var(--radius);
-  color: #fcd34d;
+  color: var(--warning);
   font-size: 0.9rem;
   align-items: center;
 }
