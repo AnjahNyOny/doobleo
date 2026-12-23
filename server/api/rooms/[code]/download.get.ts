@@ -6,7 +6,7 @@ import { generateDownloadPresignedUrl } from '../../../utils/s3'
 export default defineEventHandler(async (event) => {
   const player = await requirePlayer(event)
   const code = getRouterParam(event, 'code')!
-  const mixKey = getRoomMix(code, player.id)
+  const mixKey = await getRoomMix(code, player.id)
   if (!mixKey) {
     throw createError({ statusCode: 404, message: "Cette vidéo n'est plus disponible." })
   }

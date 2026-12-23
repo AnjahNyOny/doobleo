@@ -31,7 +31,7 @@ export default defineEventHandler(async (event) => {
   }
 
   // Seul un joueur qui double un personnage dans la partie en cours peut envoyer une prise
-  const prefix = getRecordingPrefix(body.roomCode, player.id)
+  const prefix = await getRecordingPrefix(body.roomCode, player.id)
   if (!prefix) {
     throw createError({ statusCode: 403, message: "Vous n'avez pas de prise à envoyer ici." })
   }

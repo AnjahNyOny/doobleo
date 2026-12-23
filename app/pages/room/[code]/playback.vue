@@ -44,7 +44,7 @@ listen('room_state_update', (state: any) => {
     .map((p: any) => p.username)
   finalVideoUrl.value = state.mixUrl
   errorMsg.value = state.mixError || ''
-  isMixing.value = state.status !== 'finished'
+  isMixing.value = state.status !== 'finished' || (!state.mixUrl && !state.mixError)
 })
 
 listen('room_error', ({ message }: { message: string }) => {
